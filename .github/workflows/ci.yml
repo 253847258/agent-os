@@ -1,0 +1,59 @@
+# Agent OS · CI（GitHub Actions，x86_64 Linux runner）
+# 作用：在 x86_64 环境自动做编译 + 全量测试，绕开本机 arm Mac 的交叉编译限制。
+# 触发：push / PR
+
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # x86_64 原生编译 + 测试（GitHub runner 本身就是 x86_64 Linux，无需交叉编译）
+  build-test:
+    name: build & test (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # Rust 工具链
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # 缓存 cargo 依赖（加速）
+      - uses: Swatinem/rust-cache@v2
+
+      # 系统依赖（rusqlite bundled 会静态编 SQLite，但需 gcc；无需额外系统库）
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Run tests
+        run: cargo test --workspace
+
+      # 静态自检
+      - name: Static check
+        run: bash scripts/check.sh
+
+      # 格式检查（可选，先不强制 -D warnings）
+      - name: Clippy
+        run: cargo clippy --workspace -- -D warnings
+        continue-on-error: true
+
+  # 交叉编译到 arm64（反向：验证 x86 产物），以及本机 arm 也能出 x86
+  # 说明：这里更重要的其实是「在 x86 上原生出 x86 产物」，上面 build-test 已覆盖。
+  # 此 job 用于验证 distro 出盘脚本的语法（不真正执行 debootstrap，太慢）。
+  distro-check:
+    name: distro scripts syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck / syntax
+        run: |
+          for f in distro/*.sh; do
+            bash -n "$f" && echo "✓ $f 语法 OK"
+          done

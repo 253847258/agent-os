@@ -1,0 +1,43 @@
+# 原升 Agent OS · 发行底座与覆盖层清单（唯一事实源）
+# 用途：live-build 与 OTA 工具据此装配镜像；改这里即改发行版。
+apiVersion: ais/distro/v1
+name: agente-os
+codename: ais
+
+base:
+  distro: ubuntu
+  version: "26.04"
+  variants: [desktop, mini]        # 变体见 profiles/
+  arch: [amd64]                    # M5+ 增 arm64
+
+overlay:                           # ais 覆盖层（在 base 之上叠加）
+  services:
+    - ais-agentd
+    - ais-policyd
+    - ais-served
+    - ais-consoled
+    - ais-snapd
+    - ais-otad
+  console: true                     # Rust 工作台
+  pi:
+    install: npm:@earendil-works/pi-coding-agent   # 精确版本见 contracts/VERSION_BASELINE.md
+  local_runtime: llama.cpp          # 备选 ollama
+
+systemd:
+  enable: [ais-agentd, ais-policyd, ais-served, ais-consoled, ais-snapd, ais-otad]
+  target_user: ais
+  target_group: ais
+
+partitioning:
+  efi: true
+  ab_slots: 2                       # A/B 双分区
+  data: /var/lib/ais /home
+
+signing:
+  boot: signed                      # 引导与升级包签名校验
+  packages: signed
+
+release_channels: [stable, beta]
+EOF
+sed -n '1,5p' /dev/null
+echo written

@@ -1,0 +1,5 @@
+/services/ @platform-team
+/config/policies/ @security-team
+/distro/ @release-team
+/console/ @client-team
+/docs/ADR-*.md @arch-team

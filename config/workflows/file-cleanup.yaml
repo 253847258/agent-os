@@ -1,0 +1,23 @@
+# 文件清理工作流（L1，可回滚局部变更）
+# 只删除「明确标记为可清理」的临时/缓存文件，删除前强制生成恢复快照，
+# 每一步都可回滚；绝不触碰用户文档、照片或未标记的路径。
+apiVersion: ais/workflow/v1
+id: file-cleanup
+name: 文件清理（L1）
+role: assistant
+target: self
+# 参数：target 限定可清理目录，dryRun 先试运行不改动
+params:
+  target: {type: string, pattern: "^~?/(tmp|cache|\\.cache)/?.*$", maxLength: 256}
+  dryRun: {type: bool, default: true}
+approval: {required: 1, ttlSeconds: 300}
+steps:
+  # 第 1 步：只读扫描目标目录，评估可否清理（probe 无副作用）
+  - {id: scan, kind: probe, tool: file.scan-cleanable, argv: ["${target}"], risk: L0}
+  # 第 2 步：生成恢复快照，保证后续删除可回滚（change 但幂等）
+  - {id: snapshot, kind: change, tool: file.snapshot, argv: ["${target}"], risk: L1, idempotencyKey: file-cleanup-snapshot, verify: {tool: file.assert, expect: {snapshot: true}}}
+  # 第 3 步：执行删除，附带逆操作（从快照恢复）与验收校验
+  - {id: delete, kind: change, tool: file.remove-cleanable, argv: ["${target}"], risk: L1, idempotencyKey: file-cleanup, rollback: {tool: file.restore-snapshot, argv: ["${target}"]}, verify: {tool: file.assert, expect: {removed: true}}}
+  # 第 4 步：健康校验，确保清理未误伤系统
+  - {id: verify, kind: verify, tool: verify.health, risk: L0, expect: {failedUnits: 0}}
+outputs: [cleanup-report.json]

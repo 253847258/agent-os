@@ -1,0 +1,10 @@
+apiVersion: ais/workflow/v1
+id: organize-downloads
+name: 整理下载文件夹
+role: assistant
+target: self
+steps:
+  - {id: scan, kind: probe, tool: file.read, argv: [list, "~/Downloads"], risk: L0}
+  - {id: build-plan, kind: probe, tool: file.classify, risk: L0}
+  - {id: move, kind: change, tool: file.move, risk: L1, idempotencyKey: organize-downloads, rollback: {tool: file.move, argv: [undo]}, verify: {tool: file.assert, expect: {moved: true}}}
+outputs: [report.json]

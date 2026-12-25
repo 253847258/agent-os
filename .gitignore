@@ -1,0 +1,20 @@
+node_modules/
+target/
+build/
+*.iso
+*.qcow2
+*.sqlite
+evidence/
+.env
+
+build-out/
+*.tar
+
+# live-build 构建残留
+distro/live/chroot/
+distro/live/cache/
+distro/live/.build/
+distro/live/config/
+distro/live/local/
+distro/live/auto/
+distro/live/*.build

@@ -1,0 +1,40 @@
+# ais-policyd 服务契约（策略与签名审批）
+# 传输：JSON over Unix socket（见 docs/ADR-0010）；方法名 camelCase。
+apiVersion: ais/contracts/v1
+kind: PolicydAPI
+version: 0.1.0
+description: 系统策略与签名审批——风险分级、哈希绑定、TTL、nonce 一次性、双人规则、默认拒绝
+
+ApprovalRequest:
+  id: string                 # 请求唯一标识
+  taskId: string             # 关联任务
+  planVersion: u32
+  planHash: string
+  commandsHash: string
+  hostFingerprint: string
+  approvalsRequired: u8      # 1 = 单人；2 = 双人（须不同审批人）
+  createdAtMs: u64
+  expiresAtMs: u64
+  nonce: string
+
+ApprovalGrant:
+  requestId: string
+  nonce: string
+  approver: string
+  signedAtMs: u64
+  signature: string
+
+VerifyError:
+  enum:
+    - expired                  # TTL 过期
+    - nonceMismatch            # 授予 nonce 与请求 nonce 不一致
+    - nonceReused              # 同一 (nonce, approver) 二次消费（防重放）
+    - invalidSignature         # 签名无效（当前以长度下限占位）
+    - insufficientApprovals    # 授权数量/不同人不足，含 have/need
+    - duplicateApprover        # 双人审批时审批人重复
+
+rpc:
+  - checkBinding(ApprovalRequest, planHash, commandsHash, hostFingerprint) -> bool
+  - verifyGrant(ApprovalRequest, ApprovalGrant, nowMs) -> Result<ok, VerifyError>
+  - sufficient(ApprovalRequest, [ApprovalGrant]) -> Result<ok, VerifyError>
+  - nowMs() -> u64

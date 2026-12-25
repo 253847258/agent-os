@@ -1,0 +1,72 @@
+# ais-otad 服务契约草案（语义模型；实现用本地 socket 上的 JSON，见 docs/ADR-0010）
+apiVersion: ais/contracts/v1
+kind: OtadAPI
+version: 0.1.0
+description: 镜像级 OTA（A/B 双槽位 + 校验和 + 原子切换 + 失败回滚）的接口语义
+
+# ---- 枚举 ----
+SlotId:
+  enum: [A, B]                 # 物理槽位标识：纯标识，与运行角色正交
+
+SlotRole:
+  enum: [active, standby, booting, failed]
+                                # 槽位运行角色：Active 运行中 / Standby 待写入 /
+                                # Booting 引导尝试期 / Failed 校验或启动失败
+
+UpgradeState:
+  enum: [idle, verified, staged, activated, booted, rolled_back]
+                                # OTA 状态机阶段：尚未开始 → 清单已校验 → 已暂存 →
+                                # 已原子切换（等待引导确认）→ 引导成功落定 → 已回滚
+
+VerifyError:
+  enum: [invalid_signature, hash_mismatch, target_slot_is_active,
+         slots_identical, source_not_active, staged_checksum_error, illegal_state]
+                                # 校验/状态机拒绝原因（“不该做”）
+
+StoreError:
+  enum: [store_error]           # 槽位状态原子落盘失败（“做不成”，旧快照保留）
+
+# ---- 类型定义 ----
+UpdateManifest:
+  version: string               # 目标版本号
+  sha256: string                # 目标镜像 SHA-256（十六进制小写）
+  signature: string             # 镜像签名（占位校验仅要求长度 >= 16 字节）
+  from_slot: SlotId             # 源物理槽（升级来源，必须是当前 Active）
+  to_slot: SlotId               # 目标物理槽（写入目标，必须是当前 Standby）
+
+SlotStates:
+  active: SlotId                # 当前运行（Active）的物理槽
+  standby: SlotId               # 待写入（Standby）的物理槽
+  failed: SlotId | null         # 被标记 Failed 的物理槽；null 表示无失败槽
+  tried_boot: bool              # 当前 Active 是否已成功引导（非易失）
+  boot_attempts: int            # 累计引导尝试次数（非易失，单调递增）
+
+# ---- RPC 方法（camelCase；错误返回 VerifyError / StoreError）----
+rpc:
+  # 引擎构造（本地服务实例化语义）
+  - new(store) -> otadHandle                                   # 默认 EmptyChecksum 复核算子
+  - withChecksum(otadHandle, checksum) -> otadHandle           # 注入读分区校验和算子
+
+  # 只读查询
+  - state(otadHandle) -> UpgradeState
+  - snapshot(otadHandle) -> SlotStates
+
+  # OTA 状态机（verify -> stage -> activate -> confirm_boot）
+  - verify(otadHandle, manifest, actualSha256) -> ok
+  - stage(otadHandle, manifest) -> ok
+  - activate(otadHandle, manifest) -> ok
+  - confirmBoot(otadHandle) -> ok
+
+  # 回滚
+  - rollbackBootFailure(otadHandle, manifest) -> ok            # 已切槽后引导失败：恢复原 Active，新槽标 Failed
+  - rollback(otadHandle) -> ok                                  # 未切槽：丢弃 staged 绑定退回 Verified
+
+  # 顶层纯函数
+  - verifyManifest(manifest, actualSha256) -> ok
+  - verifySignature(signature) -> ok
+  - verifyHash(expected, actual) -> ok
+  - verifySlots(manifest) -> ok
+  - runUpgrade(otadHandle, manifest, actualSha256) -> ok       # verify -> stage -> activate 一步到位
+
+  # 工具
+  - standbyOf(active) -> SlotId                                # 非 Active 槽即 Standby（A/B 互补）

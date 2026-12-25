@@ -1,0 +1,48 @@
+# ais-consoled 服务契约草案（语义模型；实现用本地 socket 上的 JSON）
+# 传输：JSON over Unix socket（NDJSON，一行一帧），见 docs/ADR-0010-rpc-json-socket.md
+# 默认拒绝：本服务所有授权判定均为 deny-by-default，方法名与参数对齐 lib 的 pub 接口。
+apiVersion: ais/contracts/v1
+kind: ConsoledAPI
+version: 0.1.0
+description: 桌面授权安全桥（desktop authorization security bridge）的接口语义
+
+capability:
+  enum: [ScreenCapture, InputInject, ClipboardRead]  # 可被授权的最小桌面能力单元
+
+authorizationToken:                                   # 短期授权令牌
+  sessionId: string                                   # 会话标识
+  capabilities: string                                # 能力位掩码（u32 十进制字符串，位对应 capability 枚举下标）
+  expiresAt: int                                      # 过期时刻（Unix 毫秒，越过即失效）
+  nonce: string                                       # 预登记的一次性随机值，校验后立即销毁以杜绝重放
+  # hasCapability(capability) -> bool                 # 附带方法：令牌是否授予指定能力
+
+tokenRequest:                                         # 令牌签发参数
+  sessionId: string                                   # 会话标识（空串拒绝）
+  capabilities: [capability]                          # 授予的能力集合（空集合拒绝）
+  ttlMs: int                                          # 存活时长（毫秒；须 0 < ttlMs <= 600000）
+  nonce: string                                       # 一次性 nonce（空串拒绝；跨会话撞车拒绝）
+
+authError:                                            # 授权判定错误（对齐 AuthError 枚举）
+  enum: [UnknownSession, Expired, Forbidden, InvalidTtl, NonceConflict, InvalidNonce]
+
+egressVerdict:                                        # 出网判定结果（可审计语义标签）
+  enum: [Allow, Deny]                                 # Allow=命中白名单放行；Deny=默认拒绝
+
+# 常量
+constants:
+  maxTtlMs: 600000                                    # 令牌存活时长硬上限（10 分钟）
+
+rpc:
+  # —— 令牌生命周期 ——
+  - issue(TokenRequest) -> AuthorizationToken | AuthError
+  - check(sessionId, capability, nonce) -> ok | AuthError
+  - checkInject(sessionId, nonce) -> ok | AuthError
+  - checkConsume(sessionId, capability, nonce) -> ok | AuthError
+  - checkConsumeInject(sessionId, nonce) -> ok | AuthError
+  - consumeNonce(sessionId, nonce) -> ok | AuthError
+  - revoke(sessionId) -> ok
+  - activeSessions() -> count
+
+  # —— 出网白名单判定（纯函数，无副作用，用于沙箱边界）——
+  - checkEgress(target, allowlist) -> bool
+  - checkEgressVerdict(target, allowlist) -> EgressVerdict

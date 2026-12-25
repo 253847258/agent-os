@@ -1,0 +1,23 @@
+# /etc/ais/config.toml — 原升 Agent OS 运行时配置（示例）
+# 六个 ais-* 服务共用；schema 见 contracts/config.schema.json。
+# 缺省（本文件不存在）时各服务纯内存运行，与 M1 骨架语义一致。
+
+[agentd]
+db_path = "/var/lib/ais/agentd/agentd.sqlite3"   # null/省略 = 纯内存
+socket_path = "/run/ais/agentd.sock"             # 本地 JSON RPC
+approval_ttl_ms = 3600000                         # 审批 TTL 1 小时
+
+[policyd]
+socket_path = "/run/ais/policyd.sock"
+
+[served]
+socket_path = "/run/ais/served.sock"
+
+[consoled]
+socket_path = "/run/ais/consoled.sock"
+
+[snapd]
+socket_path = "/run/ais/snapd.sock"
+
+[otad]
+socket_path = "/run/ais/otad.sock"

@@ -1,0 +1,21 @@
+# 周报生成工作流（L0，纯只读生成，无任何系统变更）
+# 汇总本地活动记录形成周报；全程只读，仅输出一份报告文件，
+# 不修改任何系统状态，因此归为 L0 风险等级。
+apiVersion: ais/workflow/v1
+id: report-weekly
+name: 生成周报（L0）
+role: assistant
+target: self
+# 参数：period 指定统计周期（ISO 周次），output 指定报告落盘路径
+params:
+  period: {type: string, pattern: "^\\d{4}-W\\d{2}$", maxLength: 16}
+  output: {type: string, pattern: "^~/?.+\\.md$", maxLength: 256}
+approval: none
+steps:
+  # 第 1 步：只读采集指定周期的本地活动记录
+  - {id: collect, kind: probe, tool: report.collect-activities, argv: ["${period}"], risk: L0}
+  # 第 2 步：只读汇总并分类活动（按项目/类型聚合）
+  - {id: summarize, kind: probe, tool: report.summarize, risk: L0}
+  # 第 3 步：在本机生成周报文件（L0 写档，仅新文件，不影响现有数据）
+  - {id: render, kind: change, tool: report.write, argv: ["${output}"], risk: L0, idempotencyKey: report-weekly, verify: {tool: file.assert, expect: {exists: true}}}
+outputs: [weekly-report.md]

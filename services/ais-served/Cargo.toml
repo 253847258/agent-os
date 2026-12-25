@@ -1,0 +1,18 @@
+[package]
+name = "ais-served"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Agent OS system service (ais-served)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ais-served"
+path = "src/main.rs"
+
+[dependencies]
+ais-core = { path = "../../core" }
+ais-rpc = { path = "../../rpc" }
+serde_json = "1"

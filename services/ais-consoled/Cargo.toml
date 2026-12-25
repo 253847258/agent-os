@@ -1,0 +1,17 @@
+[package]
+name = "ais-consoled"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Agent OS system service (ais-consoled)"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ais-consoled"
+path = "src/main.rs"
+
+[dependencies]
+ais-rpc = { path = "../../rpc" }
+serde_json = "1"

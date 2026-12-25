@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://agente-os.local/schemas/config.schema.json",
+  "title": "Agent OS 运行时配置（/etc/ais/config.toml）",
+  "description": "六个 ais-* 服务的运行时配置。发行版落盘于 /etc/ais/config.toml；开发/测试可用 AIS_CONFIG 环境变量覆盖路径，缺省为空 = 各服务纯内存运行（与 M1 骨架语义一致）。",
+  "type": "object",
+  "properties": {
+    "agentd": {
+      "type": "object",
+      "description": "ais-agentd 任务网关配置",
+      "properties": {
+        "db_path": {
+          "type": "string",
+          "description": "SQLite 数据库路径；null 或缺失 = 纯内存（M1 语义）",
+          "default": "/var/lib/ais/agentd/agentd.sqlite3"
+        },
+        "socket_path": {
+          "type": "string",
+          "description": "本地 unix socket 路径（服务间 JSON RPC）",
+          "default": "/run/ais/agentd.sock"
+        },
+        "approval_ttl_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "审批默认 TTL（毫秒）",
+          "default": 3600000
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "policyd": { "type": "object", "properties": { "socket_path": { "type": "string", "default": "/run/ais/policyd.sock" } }, "additionalProperties": false },
+    "served": { "type": "object", "properties": { "socket_path": { "type": "string", "default": "/run/ais/served.sock" } }, "additionalProperties": false },
+    "consoled": { "type": "object", "properties": { "socket_path": { "type": "string", "default": "/run/ais/consoled.sock" } }, "additionalProperties": false },
+    "snapd": { "type": "object", "properties": { "socket_path": { "type": "string", "default": "/run/ais/snapd.sock" } }, "additionalProperties": false },
+    "otad": { "type": "object", "properties": { "socket_path": { "type": "string", "default": "/run/ais/otad.sock" } }, "additionalProperties": false }
+  },
+  "additionalProperties": false
+}

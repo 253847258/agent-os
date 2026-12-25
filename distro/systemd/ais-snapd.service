@@ -1,0 +1,26 @@
+# ais-snapd.service — 快照与回滚（原升 Agent OS）
+# 发行版落盘 /etc/systemd/system/；专用低权限用户 ais。
+
+[Unit]
+Description=Agent OS 快照与回滚 (ais-snapd)
+Documentation=file:/usr/share/doc/agent-os/README.md
+After=network.target
+
+[Service]
+Type=simple
+User=ais
+Group=ais
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+Environment=AIS_CONFIG=/etc/ais/config.toml
+ExecStart=/usr/lib/agent-os/ais-snapd
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+# ais-agentd 服务契约草案（语义模型；实现用本地 socket 上的 JSON/gRPC）
+apiVersion: ais/contracts/v1
+kind: AgentdAPI
+version: 0.1.0
+description: 系统级智能体任务网关的接口语义
+
+task:
+  id: string            # UUIDv7
+  idempotencyKey: string
+  intent: string
+  role: string          # 角色名 -> 工具箱/权限
+  target: { host: self, fingerprint: string }
+  budget: { maxTurns: int, maxTokens: int, maxWallMs: int, maxFailures: int }
+
+status:
+  enum: [queued, planning, needs_approval, executing, verifying,
+         awaiting_human, rolling_back, completed, rolled_back, rejected, expired, failed]
+
+rpc:
+  - submitTask(TaskSpec) -> taskId
+  - getStatus(taskId) -> TaskStatus
+  - listEvents(taskId) -> [AuditEvent]
+  - requestApproval(ApprovalRequest) -> requestId
+  - grantApproval(ApprovalGrant) -> ok
+  - cancelTask(taskId, reason) -> ok

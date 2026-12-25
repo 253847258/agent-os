@@ -1,0 +1,35 @@
+apiVersion: ais/policy/v1
+name: default
+revision: 0.1.0
+riskLevels:
+  L0: {label: 只读, approval: none}
+  L1: {label: 可回滚局部变更, approval: single-or-policy, verify: required, rollback: required}
+  L2: {label: 系统变更, approval: dual, verify: required, rollback: required}
+  L3: {label: 不可逆/高危, approval: dual, execution: forbidden-in-mvp}
+approval:
+  ttlSeconds: 600
+  binding: [taskId, planVersion, planHash, commandsHash, hostFingerprint, nonce, expiresAt]
+  methods: [totp, local-key]
+  nonceSingleUse: true
+budgets: {defaults: {maxTurns: 40, maxTokens: 120000, maxWallSeconds: 1800, maxFailures: 3}, onExceeded: await-human}
+model:
+  localFirst: true
+  local: llama.cpp          # 本地推理后端
+  cloud: deepseek           # 云端回退 provider（经 pi-ai）
+  fallbackBudget: {maxCloudTokens: 40000}
+  sensitiveForceLocal: true
+forbiddenTools: [raw_shell_string, sudo_in_host, mkfs, dd_raw_device, modify_sudoers, access_host_home, access_console_socket, sidechannel_keymouse]
+forbiddenCommandPatterns:
+  - "rm\\s+-rf\\s+(/|/\\*|/etc|/var|/home|/usr)"
+  - "mkfs(\\.[a-z0-9]+)?\\s"
+  - ">\\s*/etc/sudoers"
+  - "--privileged"
+  - "docker\\.sock"
+sandbox:
+  backend: systemd-run
+  rootFilesystem: read-only
+  writablePaths: ["/workspace"]
+  network: {default: deny, egressVia: proxy, allowHosts: []}
+  limits: {cpu: 2, memoryMb: 2048, pids: 512}
+credentials: {broker: host-side, neverPersistInExecutor: true}
+audit: {appendOnly: true, journalArchive: systemd-journald, retentionDays: 90}

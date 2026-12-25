@@ -1,0 +1,34 @@
+# Agent OS 发行版构建环境（在 Ubuntu 容器内用 live-build 出 ISO / qcow2）
+FROM ubuntu:24.04
+ENV DEBIAN_FRONTEND=noninteractive
+
+# arm64 包在 ubuntu-ports 而非 archive.ubuntu.com，故先统一切到 aliyun ubuntu-ports 镜像源
+# （与 DEVMODEL 中「arm64 包缺失」踩坑结论一致），保证后续 apt 安装覆盖 arm64 架构。
+RUN sed -i -e 's|^\s*#\?\s*deb http://archive.ubuntu.com/ubuntu|deb http://mirrors.aliyun.com/ubuntu-ports|' \
+           -e 's|^\s*#\?\s*deb http://security.ubuntu.com/ubuntu|deb http://mirrors.aliyun.com/ubuntu-ports|' \
+        /etc/apt/sources.list.d/ubuntu.sources 2>/dev/null \
+ || sed -i -e 's|http://archive.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu-ports/|g' \
+           -e 's|http://security.ubuntu.com/ubuntu/|http://mirrors.aliyun.com/ubuntu-ports/|g' \
+        /etc/apt/sources.list 2>/dev/null \
+ || true
+
+# live-build 全套 + 生成 ISO 所需（xorriso 由 live-build 依赖带入）
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      live-build debootstrap squashfs-tools xorriso isolinux \
+      rsync git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# qcow2 出盘工具链（在容器内分区/格式化/装 bootloader 后转 qcow2）
+#   qemu-utils      -> qemu-img（create/convert，qcow2 主命令）
+#   gdisk           -> sgdisk（给 RAW 盘做 GPT 分区）
+#   dosfstools      -> mkfs.vfat（ef00 ESP 分区格式化）
+#   grub-efi-arm64  -> grub-install --target=arm64-efi（arm64 必需，见下）
+#   efibootmgr      -> 管理 UEFI 启动项
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      qemu-utils gdisk dosfstools grub-efi-arm64 efibootmgr \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+ENTRYPOINT ["lb"]

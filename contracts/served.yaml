@@ -1,0 +1,60 @@
+# ais-served 服务契约草案（语义模型；实现用本地 socket 上的 JSON/NDJSON，见 ADR-0010）
+apiVersion: ais/contracts/v1
+kind: ServedAPI
+version: 0.1.0
+description: 本地推理服务 + 云端回退路由的接口语义
+
+# 推理结果去向（本地 / 云端）
+backend:
+  enum: [Local, Cloud]
+
+# 路由配置
+serveConfig:
+  localEndpoint: string        # 本地推理端点（OpenAI 兼容），如 http://127.0.0.1:8080/v1
+  cloudProvider: string        # 云端 provider（经 pi-ai），如 deepseek
+  localFirst: bool             # 是否本地优先（默认 true）
+  sensitiveForceLocal: bool    # 敏感任务是否强制本地（默认 true）
+
+# 任务预算（自 ais-core Budget；仅列出路由决策实际依赖的字段）
+budget:
+  maxTokens: int               # 云端 token 配额上限；>0 即允许云端回退（MVP 简化）
+  maxFailures: int             # 任务总失败预算
+  circuitBreakThreshold: int   # 连续失败达到该值即熔断（默认 = maxFailures）
+  circuitBreakCooldownMs: int  # 熔断冷却时长（毫秒），open 持续后进入 half-open
+
+# 熔断器状态
+circuitState:
+  enum: [Closed, Open, HalfOpen]
+  # Closed   闭合：正常放行请求
+  # Open     熔断：直接拒绝请求（路由至 awaiting_human 路径）
+  # HalfOpen 半开：冷却后放行单个试探请求
+
+# 单次熔断试探结果
+decision:
+  enum: [Allow, Reject]
+  # Allow  放行请求
+  # Reject 拒绝请求（熔断期或 half-open 试探未通过）
+
+rpc:
+  # 路由决策：给定任务是否敏感、预算与本地健康状态，决定走本地还是云端。
+  # 规则（对应 default-policy.yaml 的 model 段）：
+  #   1. 敏感任务强制本地（本地不可用则报错，不回退）。
+  #   2. 本地优先 + 本地健康 → 本地。
+  #   3. 本地不可用或预算允许回退 → 云端。
+  - decide(cfg: ServeConfig, sensitive: bool, localAvailable: bool, budget: Budget)
+      -> Result<Backend>
+      # 错误：sensitive task requires local, but local backend is unavailable
+      #       no budget for cloud fallback
+
+  # 依据熔断器状态做路由闸门：熔断（open 或 half-open 试探未放行）直接拒绝，
+  # 触发方应转入 AwaitingHuman；否则委托给 decide 继续常规路由。
+  - decideWithBreaker(
+      cfg: ServeConfig,
+      sensitive: bool,
+      localAvailable: bool,
+      budget: Budget,
+      breaker: CircuitBreaker,
+      nowMs: int,      # 当前时间（毫秒时间戳）
+      turn: int,       # 请求轮次（用于 half-open 单次试探语义）
+    ) -> Result<Backend>
+      # 错误：circuit open: consecutive model timeouts tripped the breaker

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yuansheng.local/contracts/0.1.0/evidence.schema.json",
+  "title": "YsEvidenceBundle",
+  "type": "object",
+  "required": ["task", "plan", "timeline", "approvals", "result", "generatedAt"],
+  "additionalProperties": false,
+  "properties": {
+    "task": { "type": "object", "description": "任务规格与元数据（脱敏后）" },
+    "plan": { "type": "object", "description": "计划与版本、哈希" },
+    "timeline": { "type": "array", "items": { "$ref": "event.schema.json" } },
+    "approvals": {
+      "type": "array",
+      "description": "审批授予与结果记录（对齐 approval.schema.json 的 YsApprovalGrant，并含审批结果）。",
+      "items": {
+        "type": "object",
+        "required": ["requestId", "approver"],
+        "properties": {
+          "requestId": { "type": "string" },
+          "nonce": { "type": "string" },
+          "approver": { "type": "string" },
+          "signedAt": { "type": "string", "format": "date-time" },
+          "signature": { "type": "string" },
+          "outcome": { "type": "string", "enum": ["granted", "denied", "expired", "nonce_reused", "nonce_mismatch", "binding_mismatch", "insufficient_approvals"] },
+          "risk": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
+          "bindings": {
+            "type": "object",
+            "description": "审批绑定字段吻合情况（对齐 approval-request.schema.json 的 planHash/commandsHash/hostFingerprint）。",
+            "properties": {
+              "planHashMatched": { "type": "boolean" },
+              "commandsHashMatched": { "type": "boolean" },
+              "hostFingerprintMatched": { "type": "boolean" }
+            }
+          }
+        }
+      }
+    },
+    "result": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["completed", "rolled_back", "rejected", "failed", "expired", "awaiting_human", "activated", "booted"] },
+        "risk": { "type": "string", "enum": ["L0", "L1", "L2", "L3"], "description": "本任务/计划的整体风险等级（取步骤中的最高风险）。" },
+        "verify": {
+          "type": "object",
+          "description": "验证步骤结果（对齐 ais-snapd 的 verify 守卫）。",
+          "properties": {
+            "status": { "type": "string", "enum": ["verify_passed", "verify_failed"] },
+            "tool": { "type": "string" },
+            "expect": { "type": "object" }
+          }
+        },
+        "rollback": {
+          "type": "object",
+          "description": "变更回滚结果（对齐 ais-snapd 的快照前置回滚语义）。",
+          "properties": {
+            "status": { "type": "string", "enum": ["rollback.executed", "rollback.failed", "rollback.idempotent", "rollback.checksum_mismatch"] },
+            "toSnapshot": { "type": "string", "description": "回滚目标快照 id" },
+            "beforeHash": { "type": "string", "description": "恢复后的状态哈希（应等于该快照的 before_hash）" },
+            "expectedChecksum": { "type": "string", "description": "可靠回滚中快照记录的校验和" },
+            "actualChecksum": { "type": "string", "description": "可靠回滚中恢复后重算的校验和，与 expectedChecksum 不一致即视为未可靠完成" }
+          }
+        },
+        "snapshot": {
+          "type": "object",
+          "description": "变更前快照（首段变更闭环前置条件）。",
+          "properties": {
+            "id": { "type": "string" },
+            "path": { "type": "string" },
+            "beforeHash": { "type": "string" },
+            "ts": { "type": "integer" },
+            "version": { "type": "string" },
+            "checksum": { "type": "string" }
+          }
+        },
+        "ota": {
+          "type": "object",
+          "description": "OTA 原子更新结果（对齐 ais-otad 的 UpgradeState）。",
+          "properties": {
+            "version": { "type": "string" },
+            "fromSlot": { "type": "string", "enum": ["Active", "Standby"] },
+            "toSlot": { "type": "string", "enum": ["Active", "Standby"] },
+            "state": { "type": "string", "enum": ["Idle", "Verified", "Staged", "Activated", "Booted", "RolledBack"] },
+            "imageSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "failedSlot": { "type": "string", "enum": ["Active", "Standby"], "description": "引导失败后被标记为 Failed 的物理槽，需人工重镜像恢复" },
+            "bootAttempts": { "type": "integer", "minimum": 0, "description": "累计引导尝试次数（单调递增，供引导看门狗限次）" },
+            "triedBoot": { "type": "boolean", "description": "新 Active 是否已成功引导（非易失标记，决定掉电/重启后是否回滚）" }
+          }
+        }
+      }
+    },
+    "artifacts": { "type": "array", "items": { "type": "object", "properties": { "name": { "type": "string" }, "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" } } } },
+    "redactions": { "type": "array", "items": { "type": "string" }, "description": "已脱敏字段清单" },
+    "generatedAt": { "type": "string", "format": "date-time" }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yuansheng.local/contracts/0.1.0/approval-request.schema.json",
+  "title": "YsApprovalRequest",
+  "type": "object",
+  "required": ["id", "taskId", "planVersion", "planHash", "commandsHash", "hostFingerprint", "approvalsRequired", "createdAt", "expiresAt", "nonce"],
+  "additionalProperties": false,
+  "properties": {
+    "id": { "type": "string" },
+    "taskId": { "type": "string" },
+    "planVersion": { "type": "integer", "minimum": 1 },
+    "planHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "commandsHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "hostFingerprint": { "type": "string" },
+    "approvalsRequired": { "type": "integer", "enum": [1, 2] },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "expiresAt": { "type": "string", "format": "date-time" },
+    "nonce": { "type": "string" },
+    "summary": { "type": "string", "description": "面向人的摘要，不参与校验" }
+  }
+}

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yuansheng.local/contracts/0.1.0/plan.schema.json",
+  "title": "YsPlan",
+  "description": "结构化计划：由模板或 Pi 只读生成，必须通过本 Schema、策略检查与风险分级后才能进入审批/执行。",
+  "type": "object",
+  "required": ["taskId", "version", "steps", "planHash"],
+  "additionalProperties": false,
+  "properties": {
+    "taskId": { "type": "string" },
+    "version": { "type": "integer", "minimum": 1 },
+    "summary": { "type": "string" },
+    "steps": {
+      "type": "array", "minItems": 1, "maxItems": 32,
+      "items": {
+        "type": "object",
+        "required": ["id", "kind", "tool", "risk"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,31}$" },
+          "kind": { "type": "string", "enum": ["probe", "change", "verify"] },
+          "tool": { "type": "string", "description": "受控工具箱中的工具名（策略映射到具体执行器调用）" },
+          "argv": { "type": "array", "items": { "type": "string" }, "description": "参数数组；不接受 shell 字符串。需要 shell 时用受控模板并记录模板哈希" },
+          "templateRef": { "type": "string", "description": "config/workflows 中模板步骤引用" },
+          "risk": { "type": "string", "enum": ["L0", "L1", "L2", "L3"] },
+          "timeoutMs": { "type": "integer", "minimum": 1000, "maximum": 1800000 },
+          "idempotencyKey": { "type": "string" },
+          "rollback": {
+            "type": "object", "required": ["tool"],
+            "properties": { "tool": { "type": "string" }, "argv": { "type": "array", "items": { "type": "string" } } }
+          },
+          "verify": {
+            "type": "object", "required": ["tool", "expect"],
+            "properties": { "tool": { "type": "string" }, "argv": { "type": "array", "items": { "type": "string" } }, "expect": { "type": "object" } }
+          }
+        }
+      }
+    },
+    "planHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

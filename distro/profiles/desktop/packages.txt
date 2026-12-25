@@ -1,0 +1,6 @@
+# desktop 变体额外包（示例清单，M1 按需裁剪）
+gnome-shell
+ais-console
+ais-agentd
+ais-served
+llama.cpp-server

@@ -1,0 +1,62 @@
+# ais-snapd 服务契约草案（语义模型；实现用本地 socket 上的 JSON）
+# 传输见 docs/ADR-0010：JSON over Unix socket，NDJSON 一行一帧，
+# 请求/响应 {"id","method","params"} / {"id","ok","result"|"error"}，方法名 camelCase。
+apiVersion: ais/contracts/v1
+kind: SnapdAPI
+version: 0.1.0
+description: 变更前快照与回滚服务（可靠快照/幂等回滚/校验和验证）的接口语义
+
+# 变更前状态快照：记录某路径在被改动前的完整元信息。
+snapshot:
+  id: string            # 快照唯一标识
+  path: string          # 被快照的目标路径
+  beforeHash: string    # 变更前的状态哈希（状态指纹）
+  ts: uint              # 快照建立时间戳（单调递增，越大越新）
+  version: string       # 被快照对象的版本号（如配置版本 v3）
+  checksum: string      # 变更前内容的完整性校验和
+  taskId: string        # 归属任务标识
+  isComplete: bool      # 可靠可恢复判定：version 与 checksum 均非空
+
+# “确保变更前已有快照”这一前置步骤的结果。
+ensureOutcome:
+  enum: [ready, rejected]
+  ready: snapshot       # 已有快照（或依据 idempotency 复用），允许继续
+  rejected: { path: string }
+
+# 变更段完成后的去向。
+executionOutcome:
+  enum: [applied, rolledBack, preconditionFailed]
+  applied: {}           # 变更已成功落盘
+  rolledBack: { toSnapshot: string }
+  preconditionFailed: { reason: string }
+
+# 回滚结果。
+rollbackOutcome:
+  enum: [restored, noSnapshot, invalidTransition, checksumMismatch]
+  restored: { snapshotId: string }
+  noSnapshot: { path: string }
+  invalidTransition: { current: string, target: string }   # TaskStatus 状态机禁止该回滚
+  checksumMismatch: { expected: string, actual: string }
+
+# 快照存储（每路径维护“最新”索引，ts 大者胜）。
+rpc:
+  - record(Snapshot) -> snapshotId                # 记录一条快照，返回其 id
+  - latestFor(path) -> Snapshot?                  # 按路径查询最新快照，无则 null
+  - contains(snapshotId) -> bool                  # 是否存在某条快照 id
+  - listSnapshots() -> [Snapshot]                 # 列出全部快照（无序）
+  - countSnapshots() -> uint                      # 快照总数
+  - isEmptySnapshots() -> bool                    # 快照存储是否为空
+  # 执行上下文：建立回滚状态并编排「确保快照 → 执行 → 失败回滚」语义。
+  - snapshot(id, path, beforeHash, ts, taskId) -> snapshotId
+  - snapshotFull(id, path, beforeHash, ts, version, checksum, taskId) -> snapshotId
+  - ensureSnapshot(path) -> EnsureOutcome
+  - applyChange(path, taskId, apply) -> ExecutionOutcome
+  - rollback(path) -> RollbackOutcome
+  - rollbackAt(path, at) -> RollbackOutcome
+  - rollbackVerified(path, computeChecksum) -> RollbackOutcome
+  - rollbackVerifiedAt(path, at, computeChecksum) -> RollbackOutcome
+  - rolledBackAt(path) -> uint?                   # 读取某 path 回滚完成时刻，从未回滚则 null
+  - currentState(path) -> string?                 # 读取某 path 当前状态哈希，从未变更则 null
+  - listAuditLog() -> [string]                    # 返回逐步审计日志
+  # 未知故障兜底：非终态一律回 AwaitingHuman。
+  - faultStatus(current) -> TaskStatus

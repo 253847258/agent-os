@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yuansheng.local/contracts/0.1.0/approval.schema.json",
+  "title": "YsApprovalGrant",
+  "description": "审批凭证：签名者对载荷的规范化 JSON（JCS）签名；宿主在消费前验签并比对所有绑定字段。",
+  "type": "object",
+  "required": ["requestId", "nonce", "approver", "signedAt", "signature"],
+  "additionalProperties": false,
+  "properties": {
+    "requestId": { "type": "string" },
+    "nonce": { "type": "string", "description": "审批请求生成的一次性随机值，消费后失效" },
+    "approver": { "type": "string", "description": "审批人身份（与角色/权限表关联）" },
+    "signedAt": { "type": "string", "format": "date-time" },
+    "signature": { "type": "string", "description": "如 ssh-ed25519 签名或 FIDO2 断言，编码见实现文档" }
+  }
+}

@@ -1,0 +1,31 @@
+# ais-agentd.service — 系统级智能体任务网关（原升 Agent OS）
+# 发行版落盘 /etc/systemd/system/；专用低权限用户 ais（见 distro/config/ubuntu.yaml）。
+
+[Unit]
+Description=Agent OS Task Gateway (ais-agentd)
+Documentation=file:/usr/share/doc/agent-os/README.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=ais
+Group=ais
+# 只读根 + 独立 tmpfs + 最小能力；数据只写 /var/lib/ais。
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ais
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+# 配置路径；缺省（文件不存在）时纯内存运行。
+Environment=AIS_CONFIG=/etc/ais/config.toml
+ExecStart=/usr/lib/agent-os/ais-agentd
+Restart=on-failure
+RestartSec=2
+# 优雅停机：SIGTERM 后给 10s 刷盘再 SIGKILL。
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

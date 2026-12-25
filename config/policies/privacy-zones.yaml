@@ -1,0 +1,42 @@
+# 隐私分区政策：强制本地处理，阻止敏感路径的数据外发
+# 目标：将用户隐私数据（文档/相册/凭据/健康/财务等）锁定在本地，
+# 即使模型存在云端回退，也应拒绝回退并拦截一切外发工具。
+apiVersion: ais/policy/v1
+name: privacy-zones
+revision: 0.1.0
+# 受隐私保护的分区：这些路径下的任务必须本地执行，禁止外发
+privacyZones:
+  - path: ~/Documents
+    reason: 用户文档
+  - path: ~/Pictures
+    reason: 个人照片/视频
+  - path: ~/.ssh
+    reason: 私钥与凭据
+  - path: ~/Library/Keychains
+    reason: 系统钥匙串
+  - path: ~/Health
+    reason: 健康数据
+  - path: ~/Finance
+    reason: 财务数据
+# 强制规则：命中隐私分区的请求一律本地处理
+enforcement:
+  sensitiveForceLocal: true          # 敏感数据禁止回退云端
+  blockCloudFallback: true           # 命中隐私分区时禁止云端回退
+  blockEgressTools: true             # 禁止外发类工具处理隐私路径
+# 明确禁止在隐私分区上使用的工具（外发/联网/上传类）
+forbiddenTools:
+  - web.upload
+  - cloud.send
+  - web.search
+  - clipboard.remote
+  - log.ship
+# 隐私分区数据只能由本地模型、本地执行器处理
+model:
+  localFirst: true
+  local: llama.cpp
+  cloud: deepseek
+  sensitiveForceLocal: true
+# 所有对隐私分区的访问必须记入不可篡改审计日志
+audit:
+  appendOnly: true
+  privacyZoneAccessLogged: true

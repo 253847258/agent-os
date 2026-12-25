@@ -1,0 +1,12 @@
+{
+  "name": "@agente-os/pek",
+  "version": "0.0.0-skeleton",
+  "license": "Apache-2.0",
+  "keywords": ["pi-package"],
+  "type": "module",
+  "scripts": {
+    "test": "node --test src/guard.ts src/redact.ts src/usage.ts"
+  },
+  "pi": {"extensions": ["./src/guard.ts", "./src/redact.ts", "./src/usage.ts"]},
+  "peerDependencies": {"@earendil-works/pi-coding-agent": "*", "typebox": "*"}
+}

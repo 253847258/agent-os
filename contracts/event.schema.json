@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yuansheng.local/contracts/0.1.0/event.schema.json",
+  "title": "YsAuditEvent",
+  "description": "宿主审计事件（只追加，带哈希链）。",
+  "type": "object",
+  "required": ["seq", "ts", "type", "taskId", "actor", "hash"],
+  "additionalProperties": false,
+  "properties": {
+    "seq": { "type": "integer", "minimum": 1, "description": "单调递增序号" },
+    "ts": { "type": "string", "format": "date-time" },
+    "type": {
+      "type": "string",
+      "enum": [
+        "task.created", "task.transition", "run.started", "run.checkpoint",
+        "plan.proposed", "plan.rejected", "plan.accepted",
+        "approval.requested", "approval.granted", "approval.denied", "approval.expired",
+        "approval.replay_blocked", "approval.nonce_mismatch", "approval.binding_mismatch", "approval.insufficient",
+        "tool.call", "tool.blocked", "tool.result", "budget.exceeded",
+        "change.executed", "verify.passed", "verify.failed", "rollback.executed", "rollback.failed", "rollback.checksum_mismatch",
+        "snapshot.created", "snapshot.restored",
+        "ota.verified", "ota.staged", "ota.activated", "ota.booted", "ota.rollback.executed", "ota.rollback.failed", "ota.signature.invalid",
+        "ota.hash_mismatch", "ota.target_slot_active", "ota.slots_identical", "ota.source_not_active", "ota.staged_checksum_error",
+        "evidence.exported"
+      ]
+    },
+    "taskId": { "type": "string" },
+    "runId": { "type": "string" },
+    "actor": { "type": "string", "description": "user:<id> / system:<component> / worker:<runId>" },
+    "risk": {
+      "type": "string",
+      "enum": ["L0", "L1", "L2", "L3"],
+      "description": "事件关联步骤/任务的风险等级（对齐 plan.schema.json 的 risk 枚举）。审批流事件（approval.* / verify.* / rollback.* / ota.*）应携带。"
+    },
+    "result": {
+      "type": "string",
+      "enum": ["granted", "denied", "expired", "nonce_reused", "nonce_mismatch", "binding_mismatch", "insufficient_approvals", "rejected", "verify_passed", "verify_failed", "rolled_back", "rollback_failed", "checksum_mismatch", "activated", "booted", "signature_invalid", "hash_mismatch", "target_slot_active", "slots_identical", "source_not_active", "staged_checksum_error", "completed", "failed"],
+      "description": "事件结果：审批结果（granted/denied/expired，以及 nonce 重放/不匹配、哈希绑定失效、双人不足等拒绝原因）、验证结果（verify_passed/verify_failed）、计划拒绝（rejected）、回滚/OTA 结果（rolled_back/rollback_failed/checksum_mismatch/activated/booted）、OTA 校验失败原因（signature_invalid/hash_mismatch/target_slot_active/slots_identical/source_not_active/staged_checksum_error）等。"
+    },
+    "summary": { "type": "string" },
+    "data": { "type": "object" },
+    "prevHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "hash": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

@@ -1,0 +1,7 @@
+apiVersion: ais/role/v1
+name: assistant
+title: 日常助理（本地优先）
+model: {tier: local, fallback: cloud}
+tools: [file.read, file.organize, app.launch, setting.read, web.search, note.write]
+approval: none-for-L0
+instructions: 默认本地模型；文件/剪贴板/账号等隐私任务不得回退云端。

@@ -1,0 +1,3 @@
+# mini 变体额外包（M5+）
+ais-agentd
+ais-served

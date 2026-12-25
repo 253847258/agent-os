@@ -1,0 +1,12 @@
+apiVersion: ais/workflow/v1
+id: install-app
+name: 安装软件（L2）
+role: changer
+target: self
+params: {package: {type: string, pattern: "^[a-z0-9][a-z0-9+.-]*$", maxLength: 128}}
+approval: {required: 2, ttlSeconds: 600}
+steps:
+  - {id: precheck, kind: probe, tool: pkg.query, argv: ["${package}"], risk: L0}
+  - {id: install, kind: change, tool: pkg.install, argv: ["${package}"], risk: L2, rollback: {tool: pkg.remove, argv: ["${package}"]}, verify: {tool: pkg.assert-installed, expect: {installed: true}}}
+  - {id: health, kind: verify, tool: verify.health, risk: L0, expect: {failedUnits: 0}}
+outputs: [change-record.json]
