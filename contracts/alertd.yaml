@@ -1,0 +1,43 @@
+# ais-alertd 服务契约草案（语义模型；实现走本地 socket JSON-RPC）
+# 告警与自愈守护（M9-S3 告警自愈安全核心）。
+apiVersion: ais/contracts/v1
+kind: AlertdAPI
+version: 0.1.0
+description: 告警去重/分级 + 自愈动作审批（默认拒绝）+ 熔断
+
+alert:
+  alertId: string          # 唯一（含 seq）；(source, metric) 为去重指纹
+  source: string           # 监控源（prometheus / host-probe）
+  metric: string
+  severity: info|warning|critical   # 去重合并时升级不降级
+  message: string
+  firstSeenMs: uint
+  count: uint              # 冷却窗口内合并计数
+
+heal:
+  approvalId: string
+  alertId: string
+  description: string
+  risk: L0|L1|L2|L3
+  decision: pending|approved|denied
+
+circuit:
+  # 按 source 维度熔断：连续失败达阈值 → open；冷却到期 → halfOpen；
+  # 试探成功 → closed；失败回 open。Open 期间新动作/批准一律拒绝。
+  state: closed|open|halfOpen
+
+rpc:
+  - reportAlert(source, metric, severity, message) -> { alertId, count, severity }
+  - proposeHeal(approvalId, alertId, description, risk) -> { decision }
+  - approveHeal(approvalId) -> { status }         # 熔断中拒绝
+  - denyHeal(approvalId) -> { status }
+  - recordOutcome(approvalId, success) -> { ok }  # 宿主执行后回填（熔断输入）
+  - getPendingHeals() -> { items }                # 按风险降序
+  - getAlerts() -> { items }                      # 按严重度降序
+  - getCircuit(source) -> { state }
+
+security:
+  default: deny      # 自愈动作默认拒绝
+  circuit: 连续失败达阈值熔断（默认 3），冷却（默认 60s）后 half-open
+  idempotency: approvalId 幂等，重放安全
+  audit: 告警与自愈动作全生命周期进审计流

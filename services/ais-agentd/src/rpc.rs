@@ -172,9 +172,9 @@ mod tests {
             let daemon = AgentDaemon::new();
             let _ = serve_rpc(daemon, &serve_path);
         });
-        // 等 socket 就绪。
+        // 等 socket 就绪（connect 探测：文件存在 ≠ 服务已 bind，避免竞态）。
         for _ in 0..100 {
-            if std::path::Path::new(&path_s).exists() { break; }
+            if std::os::unix::net::UnixStream::connect(&path_s).is_ok() { break; }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
@@ -206,7 +206,7 @@ mod tests {
             let _ = serve_rpc(daemon, &serve_path);
         });
         for _ in 0..100 {
-            if std::path::Path::new(&path_s).exists() { break; }
+            if std::os::unix::net::UnixStream::connect(&path_s).is_ok() { break; }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         let err = ais_rpc::call(&path_s, "noSuchMethod", serde_json::json!({})).expect_err("应返回错误");

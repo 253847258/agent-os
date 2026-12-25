@@ -66,7 +66,7 @@ docker run --rm --platform linux/amd64 --entrypoint "" \
       echo "== 注入 ais 覆盖层 =="
       # 服务二进制
       mkdir -p /tmp/rootfs/usr/lib/agent-os
-      for b in ais-agentd ais-policyd ais-served ais-consoled ais-snapd ais-otad ais-a2ad ais-sshguard ais-infrad ais-console; do
+      for b in ais-agentd ais-policyd ais-served ais-consoled ais-snapd ais-otad ais-a2ad ais-sshguard ais-infrad ais-alertd ais-console; do
         if [ -f "/ais-bin/$b" ]; then
           install -m 0755 "/ais-bin/$b" /tmp/rootfs/usr/lib/agent-os/$b
         fi
@@ -94,6 +94,8 @@ socket_path = "/run/ais/a2ad.sock"
 socket_path = "/run/ais/sshguard.sock"
 [infrad]
 socket_path = "/run/ais/infrad.sock"
+[alertd]
+socket_path = "/run/ais/alertd.sock"
 [snapd]
 socket_path = "/run/ais/snapd.sock"
 [otad]

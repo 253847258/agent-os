@@ -1,0 +1,28 @@
+# ais-alertd.service — 告警与自愈守护（原升 Agent OS）
+# 发行版落盘 /etc/systemd/system/；专用低权限用户 ais。
+# 安全语义：自愈动作默认拒绝，须本机管理员批准；连续失败熔断。
+
+[Unit]
+Description=Agent OS Alert Daemon (ais-alertd)
+Documentation=file:/usr/share/doc/agent-os/README.md
+After=network.target
+
+[Service]
+Type=simple
+User=ais
+Group=ais
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ais
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+Environment=AIS_ALERTD_SOCK=/run/ais/alertd.sock
+ExecStart=/usr/lib/agent-os/ais-alertd
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

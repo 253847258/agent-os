@@ -44,6 +44,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ais-alertd"
+version = "0.1.0"
+dependencies = [
+ "ais-core",
+ "ais-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ais-console"
 version = "0.1.0"
 dependencies = [
