@@ -5,9 +5,18 @@
 // listEvents 待审计事件表落地（M5+ 证据包）后补。
 
 use crate::{AgentDaemon, SubmitError, TaskSpec, TaskStatus, WaitPolicy};
-use ais_core::Budget;
+use ais_core::{Budget, Risk};
 use ais_rpc::{RpcError, serve};
 use std::sync::{Arc, Mutex};
+
+fn risk_name(r: Risk) -> &'static str {
+    match r {
+        Risk::L0 => "L0",
+        Risk::L1 => "L1",
+        Risk::L2 => "L2",
+        Risk::L3 => "L3",
+    }
+}
 
 /// 把 `AgentDaemon` 以 RPC 服务暴露在 `socket_path`。
 /// 返回 `io::Error` 表示 socket 绑定失败；其余错误经 handler 转成 RPC 错误响应。
@@ -96,6 +105,85 @@ fn dispatch(
                     "background": n.background,
                 })).collect::<Vec<_>>()
             }))
+        }
+        // M9-P1 BOT 与动态子智能体（复刻 Pi Durable BOT 语义）。
+        "createBot" => {
+            let name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 name".into(),
+            })?;
+            let model = params.get("model").and_then(|v| v.as_str()).map(|s| s.to_string());
+            let tools = params
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|t| t.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let risk_budget = match params.get("riskBudget").and_then(|v| v.as_str()).unwrap_or("L2") {
+                "L0" => Risk::L0, "L1" => Risk::L1, "L2" => Risk::L2, "L3" => Risk::L3,
+                other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险预算：{other}") }),
+            };
+            let spec = crate::BotSpec { name: name.to_string(), model, tools, risk_budget };
+            let bot_id = d.create_bot(spec).map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "botId": bot_id }))
+        }
+        "listBots" => {
+            let bots = d.list_bots();
+            Ok(serde_json::json!({
+                "items": bots.iter().map(|b| serde_json::json!({
+                    "botId": b.bot_id,
+                    "name": b.name,
+                    "model": b.model,
+                    "tools": b.tools,
+                    "riskBudget": risk_name(b.risk_budget),
+                    "status": b.status.as_str(),
+                    "anchorTaskId": b.anchor_task_id,
+                })).collect::<Vec<_>>()
+            }))
+        }
+        "stopBot" => {
+            let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 botId".into(),
+            })?;
+            d.stop_bot(bot_id).map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "startBot" => {
+            let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 botId".into(),
+            })?;
+            d.start_bot(bot_id).map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "botMessage" => {
+            let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 botId".into(),
+            })?;
+            let input = params.get("input").and_then(|v| v.as_str()).unwrap_or("");
+            let risk = match params.get("risk").and_then(|v| v.as_str()).unwrap_or("L1") {
+                "L0" => Risk::L0, "L1" => Risk::L1, "L2" => Risk::L2, "L3" => Risk::L3,
+                other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险：{other}") }),
+            };
+            let task_id = d.bot_message(bot_id, input, risk)
+                .map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "taskId": task_id }))
+        }
+        "spawnSubagent" => {
+            let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 botId".into(),
+            })?;
+            let spec = parse_task_spec(params)?;
+            let risk = match params.get("risk").and_then(|v| v.as_str()).unwrap_or("L1") {
+                "L0" => Risk::L0, "L1" => Risk::L1, "L2" => Risk::L2, "L3" => Risk::L3,
+                other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险：{other}") }),
+            };
+            let background = params.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+            let child = d.spawn_subagent(bot_id, spec, risk, background)
+                .map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "childTaskId": child }))
         }
         other => Err(RpcError { code: "MethodNotFound".into(), message: format!("未知方法：{other}") }),
     }

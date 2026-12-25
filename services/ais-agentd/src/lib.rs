@@ -4,6 +4,7 @@
 // M2 增量：SQLite WAL 持久化背板（store.rs，对齐 docs/CHECKPOINT-DESIGN.md），
 //         默认仍内存，`AgentDaemon::open(...)` 启用持久化，兑现 F1/F3/F10 崩溃恢复。
 
+pub mod bot;
 pub mod plan;
 pub mod rpc;
 pub mod store;
@@ -12,6 +13,7 @@ pub use ais_core::{
     can_transition, on_unknown_fault, transition, Budget, Risk, StepKind, TaskSpec, TaskStatus,
 };
 
+pub use bot::{Bot, BotError, BotRegistry, BotSpec, BotStatus};
 pub use store::{StatusUpdateOutcome, StoreError, TaskStore};
 
 /// 组装配置：默认内存，或指定 SQLite 路径启用持久化。
@@ -32,6 +34,10 @@ pub struct AgentDaemon {
     /// 审批 TTL 默认时长（毫秒）；供 SQLite 背板 `set_approved` 落盘 expires_at_ms。
     /// 内存背板无 TTL 语义（保持 M1 布尔行为）。
     ttl_default_ms: u64,
+    /// BOT 注册表（M9-P1 复刻 Pi 的 BOT/子智能体；内存版，持久化列 P1.5）。
+    bots: BotRegistry,
+    /// BOT 消息序号（幂等键生成）。
+    bot_msg_seq: u64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -81,7 +87,7 @@ impl AgentDaemon {
     }
 
     fn with_store(store: Box<dyn TaskStore>, ttl_default_ms: u64) -> Self {
-        AgentDaemon { store, ttl_default_ms }
+        AgentDaemon { store, ttl_default_ms, bots: BotRegistry::new(), bot_msg_seq: 0 }
     }
 
     /// 提交任务：同一 idempotency_key 返回已有 task_id（幂等，不重复建任务）。
@@ -229,6 +235,103 @@ impl AgentDaemon {
             store::WaitPolicy::Any => (statuses.iter().all(|s| !is_terminal(*s)), statuses.iter().any(|s| is_terminal(*s)), false),
         };
         ParentBlock { blocked, resume, abort_rest }
+    }
+
+    // ---------- M9-P1 BOT 与动态子智能体（复刻 Pi Durable BOT 语义） ----------
+
+    /// 新建 BOT：注册 + 创建常驻 anchor 任务（BOT 的持久对话锚点）。
+    /// 幂等：同名返回既有 BOT（不重复建 anchor）。
+    pub fn create_bot(&mut self, spec: BotSpec) -> Result<String, BotError> {
+        if let Some(existing) = self.bots.get_by_name(&spec.name) {
+            return Ok(existing.bot_id.clone());
+        }
+        // 先建 anchor 任务（幂等键 = bot-anchor-{name}），注册时携带其 id。
+        let anchor_spec = TaskSpec {
+            id: format!("anchor-{}", spec.name),
+            idempotency_key: format!("bot-anchor-{}", spec.name),
+            intent: format!("BOT「{}」常驻锚点", spec.name),
+            role: "bot-anchor".into(),
+            host_fingerprint: "self".into(),
+            budget: Budget::default(),
+        };
+        let anchor_id = self.submit_inner(&anchor_spec, None);
+        let (bot_id, _) = self.bots.register(spec, anchor_id, now_ms());
+        Ok(bot_id)
+    }
+
+    /// 全部 BOT（按创建序）。
+    pub fn list_bots(&self) -> Vec<&Bot> {
+        self.bots.list()
+    }
+
+    /// 按 id 查 BOT。
+    pub fn get_bot(&self, bot_id: &str) -> Option<&Bot> {
+        self.bots.get(bot_id)
+    }
+
+    /// 停止 BOT（停止后拒绝消息与子智能体）。
+    pub fn stop_bot(&mut self, bot_id: &str) -> Result<(), BotError> {
+        if self.bots.get(bot_id).is_none() {
+            return Err(BotError::NotFound(bot_id.to_string()));
+        }
+        self.bots.set_status(bot_id, BotStatus::Stopped);
+        Ok(())
+    }
+
+    /// 启动（恢复 Idle）。
+    pub fn start_bot(&mut self, bot_id: &str) -> Result<(), BotError> {
+        if self.bots.get(bot_id).is_none() {
+            return Err(BotError::NotFound(bot_id.to_string()));
+        }
+        self.bots.set_status(bot_id, BotStatus::Idle);
+        Ok(())
+    }
+
+    /// 向 BOT 提一条消息：在其 anchor 下创建子任务（对齐 Pi submit input）。
+    /// 消息子任务 policy=Any（每条消息独立；anchor 为后台常驻不阻塞）。
+    pub fn bot_message(
+        &mut self,
+        bot_id: &str,
+        input: &str,
+        risk: Risk,
+    ) -> Result<String, BotError> {
+        let bot = self.bots.get(bot_id).cloned().ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        if bot.status == BotStatus::Stopped {
+            return Err(BotError::Stopped(bot.name));
+        }
+        self.bots.check_budget(bot_id, risk)?;
+        self.bot_msg_seq += 1;
+        let spec = TaskSpec {
+            id: format!("{bot_id}-msg-{}", self.bot_msg_seq),
+            idempotency_key: format!("{bot_id}-msg-{}", self.bot_msg_seq),
+            intent: input.to_string(),
+            role: "bot-message".into(),
+            host_fingerprint: "self".into(),
+            budget: Budget::default(),
+        };
+        let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::Any, false)
+            .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
+        self.bots.set_status(bot_id, BotStatus::Busy);
+        Ok(child)
+    }
+
+    /// BOT 动态创建子智能体：在 anchor 下创建 child（对齐 Pi subagent 工具）。
+    /// `background=true` 的后台子智能体不阻塞 anchor（对齐 Pi background task）。
+    pub fn spawn_subagent(
+        &mut self,
+        bot_id: &str,
+        spec: TaskSpec,
+        risk: Risk,
+        background: bool,
+    ) -> Result<String, BotError> {
+        let bot = self.bots.get(bot_id).cloned().ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        if bot.status == BotStatus::Stopped {
+            return Err(BotError::Stopped(bot.name));
+        }
+        self.bots.check_budget(bot_id, risk)?;
+        let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::AllSettled, background)
+            .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
+        Ok(child)
     }
 }
 
@@ -390,6 +493,96 @@ mod tests {
         let p = d.submit(&spec("p1", "kp"));
         let b = d.parent_blocked(&p);
         assert!(!b.blocked && !b.resume && !b.abort_rest);
+    }
+
+    // ---------- M9-P1 BOT 与动态子智能体 ----------
+
+    fn bot_spec(name: &str) -> BotSpec {
+        BotSpec {
+            name: name.into(),
+            model: Some("local-qwen".into()),
+            tools: vec!["file".into(), "shell".into()],
+            risk_budget: Risk::L2,
+        }
+    }
+
+    #[test]
+    fn create_bot_is_idempotent_with_anchor() {
+        let mut d = AgentDaemon::new();
+        let id1 = d.create_bot(bot_spec("ops-bot")).unwrap();
+        let id2 = d.create_bot(bot_spec("ops-bot")).unwrap();
+        assert_eq!(id1, id2, "同名幂等");
+        assert_eq!(d.list_bots().len(), 1);
+        // anchor 任务在任务图中（顶层）。
+        let bot = d.get_bot(&id1).unwrap();
+        assert!(bot.anchor_task_id.starts_with("anchor-ops-bot"));
+        let graph = d.task_graph().unwrap();
+        assert!(graph.iter().any(|n| n.task_id == bot.anchor_task_id && n.owner.is_none()));
+    }
+
+    #[test]
+    fn bot_message_creates_child_under_anchor() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap();
+        let child = d.bot_message(&id, "清理 /var/log 老日志", Risk::L1).unwrap();
+        // 子任务挂 anchor 下。
+        let bot = d.get_bot(&id).unwrap();
+        let children = d.store.get_children(&bot.anchor_task_id);
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].child_id, child);
+        assert_eq!(children[0].policy, WaitPolicy::Any);
+        // BOT 状态 → Busy。
+        assert_eq!(d.get_bot(&id).unwrap().status, BotStatus::Busy);
+    }
+
+    #[test]
+    fn bot_rejects_message_over_budget() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap(); // budget L2
+        let err = d.bot_message(&id, "rm -rf /var/cache", Risk::L3).unwrap_err();
+        assert!(matches!(err, BotError::RiskOverBudget { .. }));
+        // 未挂载任何子任务。
+        let bot = d.get_bot(&id).unwrap();
+        assert!(d.store.get_children(&bot.anchor_task_id).is_empty());
+    }
+
+    #[test]
+    fn stopped_bot_rejects_message_and_subagent() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap();
+        d.stop_bot(&id).unwrap();
+        let err = d.bot_message(&id, "x", Risk::L1).unwrap_err();
+        assert!(matches!(err, BotError::Stopped(_)));
+        let err = d.spawn_subagent(&id, spec("s1", "k1"), Risk::L1, false).unwrap_err();
+        assert!(matches!(err, BotError::Stopped(_)));
+        // 重启后可操作。
+        d.start_bot(&id).unwrap();
+        assert!(d.bot_message(&id, "x", Risk::L1).is_ok());
+    }
+
+    #[test]
+    fn spawn_subagent_foreground_and_background() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap();
+        let fg = d.spawn_subagent(&id, spec("sub-fg", "k-fg"), Risk::L2, false).unwrap();
+        let bg = d.spawn_subagent(&id, spec("sub-bg", "k-bg"), Risk::L2, true).unwrap();
+        let bot = d.get_bot(&id).unwrap();
+        let children = d.store.get_children(&bot.anchor_task_id);
+        assert_eq!(children.len(), 2);
+        let fg_link = children.iter().find(|c| c.child_id == fg).unwrap();
+        let bg_link = children.iter().find(|c| c.child_id == bg).unwrap();
+        assert!(!fg_link.background);
+        assert!(bg_link.background);
+        // anchor 阻塞判定：仅前台子智能体参与。
+        assert!(d.parent_blocked(&bot.anchor_task_id).blocked, "前台子智能体未完成应阻塞");
+    }
+
+    #[test]
+    fn subagent_over_budget_is_rejected() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap(); // budget L2
+        let err = d.spawn_subagent(&id, spec("sub-l3", "k-l3"), Risk::L3, false).unwrap_err();
+        assert!(matches!(err, BotError::RiskOverBudget { .. }));
     }
 
     #[test]

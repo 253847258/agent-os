@@ -23,3 +23,22 @@ rpc:
   - requestApproval(ApprovalRequest) -> requestId
   - grantApproval(ApprovalGrant) -> ok
   - cancelTask(taskId, reason) -> ok
+  # M7 任务图
+  - submitChildTask(parentTaskId, spec, policy, background) -> childTaskId
+  - getTaskGraph() -> { nodes: [TaskGraphNode] }
+  # M9-P1 BOT 与动态子智能体（复刻 Pi Durable BOT 语义）
+  - createBot(name, model?, tools, riskBudget) -> botId      # 幂等；自动建 anchor 常驻任务
+  - listBots() -> { items: [Bot] }
+  - stopBot(botId) -> ok                                      # 停止后拒绝消息/子智能体
+  - startBot(botId) -> ok
+  - botMessage(botId, input, risk) -> taskId                  # 锚点下建子任务(policy=Any)
+  - spawnSubagent(botId, spec, risk, background) -> childTaskId  # 动态子智能体(ownership=anchor)
+
+bot:
+  botId: string
+  name: string            # 幂等键
+  model: string?          # None = served 默认路由
+  tools: [string]         # 工具集白名单
+  riskBudget: L0-L3       # 权限域上限：子任务/消息风险不得越界
+  status: idle|busy|stopped
+  anchorTaskId: string    # 持久对话锚点（顶层后台任务）
