@@ -1,11 +1,14 @@
-//! GTK4 + libadwaita 桌面骨架（仅在 `--features gtk4` 下编译）。
+//! GTK4 + libadwaita 桌面（仅在 `--features gtk4` 下编译）。
 //!
 //! 结构对应 docs/CONSOLE-GTK4.md §4/§6：
-//!   AdwApplication → AdwApplicationWindow → HeaderBar + AdwTabView（三个页签占位）。
-//! 本文件只表达「窗口 + 顶栏 + 三视图页签」的骨架；对话 / 时间线 / 审批页的真实
-//! 实现（backend.rs 接 ais-rpc、state.rs 映射 lib 数据模型）留待 x86 环境照方案落地。
+//!   AdwApplication → AdwApplicationWindow → HeaderBar + AdwTabView（三视图页签）。
+//! 三视图（对话 / 时间线 / 审批）由 `ui/*` 提供，数据模型映射在 `state.rs`；
+//! 后端接线（backend.rs 的 ais-rpc 轮询）留待 x86 真机环境。
 //!
-//! 本机无 gtk4，未编译；仅作可读骨架。
+//! 本机无 gtk4，未编译；正确性由 x86 CI（gtk4-build job）验证。
+
+mod state;
+mod ui;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
@@ -72,16 +75,13 @@ fn build_main_window(app: &libadwaita::Application) {
     let tabs = libadwaita::TabView::new();
     let tab_bar = libadwaita::TabBar::builder().view(&tabs).autohide(false).build();
 
-    // 页签 1：对话。
-    let chat = placeholder_page("对话", "对话工作台（chat）——输入命令 → submitTask");
-    // 页签 2：时间线。
-    let timeline = placeholder_page("时间线", "任务时间线（timeline）——listEvents 增量");
-    // 页签 3：审批。
-    let approvals = placeholder_page("审批", "审批卡（approvals）——grantApproval");
+    // 演示数据状态（静态渲染；后端接入后改为轮询 getStatus/listEvents 的结果）。
+    let state = ui::sample_state();
 
+    // 三视图：对话 / 时间线 / 审批（真实组件，非占位）。
     // `TabView::append(&child)` 接收**子 Widget**并返回 `TabPage`（子→页签是反向的，
-    // TabPage 不可直接 `new`；E0277/E0599 根因）。返回的 TabPage 用于设置标题。
-    for (title, child) in [("对话", chat), ("时间线", timeline), ("审批", approvals)] {
+    // TabPage 不可直接 `new`）。返回的 TabPage 用于设置标题。
+    for (title, child) in ui::build_tabs(&state) {
         let page = tabs.append(&child);
         page.set_title(title);
     }
@@ -96,19 +96,4 @@ fn build_main_window(app: &libadwaita::Application) {
     window.set_content(Some(&toast_overlay));
 
     window.present();
-}
-
-/// 一个占位页签的内容：说明文字。真实实现替换为对应视图（见方案 §4）。
-/// 返回承载内容的 `gtk4::Widget`，由调用方 `TabView::append` 包成 `TabPage` 并设置标题。
-/// （`title` 参数保留签名以说明意图；页签标题实际由 `page.set_title` 承担。）
-fn placeholder_page(_title: &str, hint: &str) -> gtk4::Widget {
-    let label = gtk4::Label::new(Some(hint));
-    label.set_wrap(true);
-    label.set_margin_top(24);
-    label.set_margin_bottom(24);
-
-    let boxed = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-    boxed.append(&label);
-
-    boxed.upcast()
 }
