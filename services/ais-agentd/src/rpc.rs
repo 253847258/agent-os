@@ -220,6 +220,32 @@ fn dispatch(
             let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
             Ok(serde_json::json!({ "matches": d.match_skills(text) }))
         }
+        // M9-P3 工具注册表（复刻 Pi registerTool + 信任审批）。
+        "registerTool" => {
+            let tool: crate::ToolSpec =
+                serde_json::from_value(params.get("tool").cloned().unwrap_or(serde_json::Value::Null))
+                    .map_err(|e| RpcError { code: "InvalidParams".into(), message: format!("tool 解析失败：{e}") })?;
+            let trusted = d.register_tool(tool)
+                .map_err(|e| RpcError { code: "ToolError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "trusted": trusted }))
+        }
+        "listTools" => {
+            let tools = d.list_tools();
+            Ok(serde_json::json!({
+                "items": tools.iter().map(|(name, desc, risk, trusted)| serde_json::json!({
+                    "name": name, "description": desc, "risk": risk_name(*risk), "trusted": trusted,
+                })).collect::<Vec<_>>()
+            }))
+        }
+        "trustTool" => {
+            let name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 name".into(),
+            })?;
+            d.trust_tool(name)
+                .map_err(|e| RpcError { code: "ToolError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
         "spawnSubagent" => {
             let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
                 code: "InvalidParams".into(),

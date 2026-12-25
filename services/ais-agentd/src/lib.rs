@@ -9,6 +9,7 @@ pub mod plan;
 pub mod rpc;
 pub mod skills;
 pub mod store;
+pub mod tools;
 
 pub use ais_core::{
     can_transition, on_unknown_fault, transition, Budget, Risk, StepKind, TaskSpec, TaskStatus,
@@ -16,6 +17,7 @@ pub use ais_core::{
 
 pub use bot::{Bot, BotError, BotRegistry, BotSpec, BotStatus};
 pub use skills::{parse_skill_md, Skill, SkillError, SkillRegistry};
+pub use tools::{ToolError, ToolRegistry, ToolSpec};
 pub use store::{StatusUpdateOutcome, StoreError, TaskStore};
 
 /// 组装配置：默认内存，或指定 SQLite 路径启用持久化。
@@ -40,6 +42,8 @@ pub struct AgentDaemon {
     bot_msg_seq: u64,
     /// skills 注册表（M9-P3 复刻 Pi skills；内存缓存，源文件在文件系统）。
     skills: SkillRegistry,
+    /// 工具注册表（M9-P3 复刻 Pi registerTool；BOT 工具白名单在此闭环）。
+    tools: ToolRegistry,
 }
 
 #[derive(Debug, PartialEq)]
@@ -89,7 +93,13 @@ impl AgentDaemon {
     }
 
     fn with_store(store: Box<dyn TaskStore>, ttl_default_ms: u64) -> Self {
-        AgentDaemon { store, ttl_default_ms, bot_msg_seq: 0, skills: SkillRegistry::new() }
+        AgentDaemon {
+            store,
+            ttl_default_ms,
+            bot_msg_seq: 0,
+            skills: SkillRegistry::new(),
+            tools: ToolRegistry::new(),
+        }
     }
 
     /// 提交任务：同一 idempotency_key 返回已有 task_id（幂等，不重复建任务）。
@@ -246,6 +256,12 @@ impl AgentDaemon {
     pub fn create_bot(&mut self, spec: BotSpec) -> Result<String, BotError> {
         if let Some(existing) = self.store.get_bot_by_name(&spec.name) {
             return Ok(existing.bot_id.clone());
+        }
+        // 工具白名单闭环：非空 tools 必须全部是注册表中已信任的工具。
+        if !spec.tools.is_empty() {
+            self.tools
+                .validate_toolset(&spec.tools)
+                .map_err(|e| BotError::NotFound(format!("工具集非法：{e}")))?;
         }
         // 先建 anchor 任务（幂等键 = bot-anchor-{name}），注册时携带其 id。
         let anchor_spec = TaskSpec {
@@ -458,6 +474,28 @@ impl AgentDaemon {
     pub fn match_skills(&self, task_text: &str) -> Vec<String> {
         self.skills.match_task(task_text)
     }
+
+    // ---------- M9-P3 工具注册表（复刻 Pi registerTool + 信任审批） ----------
+
+    /// 注册工具（默认未信任）。返回是否已信任（幂等重放时保留既有）。
+    pub fn register_tool(&mut self, spec: ToolSpec) -> Result<bool, ToolError> {
+        self.tools.register(spec)
+    }
+
+    /// 工具列表（name/description/risk/trusted）。
+    pub fn list_tools(&self) -> Vec<(String, String, Risk, bool)> {
+        self.tools.list()
+    }
+
+    /// 取工具声明（未信任拒绝）。
+    pub fn get_tool(&self, name: &str) -> Result<&ToolSpec, ToolError> {
+        self.tools.get(name)
+    }
+
+    /// 信任工具（本机管理员审批后启用）。
+    pub fn trust_tool(&mut self, name: &str) -> Result<(), ToolError> {
+        self.tools.trust(name)
+    }
 }
 
 /// abort 的目标迁移：未执行态直接拒绝，执行态走回滚。
@@ -649,7 +687,7 @@ mod tests {
         BotSpec {
             name: name.into(),
             model: Some("local-qwen".into()),
-            tools: vec!["file".into(), "shell".into()],
+            tools: vec![],
             risk_budget: Risk::L2,
         }
     }
@@ -731,6 +769,29 @@ mod tests {
         let id = d.create_bot(bot_spec("ops-bot")).unwrap(); // budget L2
         let err = d.spawn_subagent(&id, spec("sub-l3", "k-l3"), Risk::L3, false).unwrap_err();
         assert!(matches!(err, BotError::RiskOverBudget { .. }));
+    }
+
+    #[test]
+    fn bot_tools_must_be_registered_and_trusted() {
+        let mut d = AgentDaemon::new();
+        // 注册两个工具（默认未信任）。
+        for (name, risk) in [("file", Risk::L1), ("shell", Risk::L2)] {
+            d.register_tool(ToolSpec {
+                name: name.into(),
+                description: format!("{name} 工具"),
+                parameters: serde_json::json!({ "type": "object", "properties": {} }),
+                risk,
+            })
+            .unwrap();
+        }
+        // 未信任工具 → create_bot 拒绝。
+        let mut spec = bot_spec("ops-bot");
+        spec.tools = vec!["shell".into()];
+        assert!(d.create_bot(spec.clone()).is_err(), "未信任工具应拒绝");
+        // 信任后 → 通过。
+        d.trust_tool("shell").unwrap();
+        let id = d.create_bot(spec).unwrap();
+        assert_eq!(d.get_bot(&id).unwrap().tools, vec!["shell".to_string()]);
     }
 
     // ---------- M9-P2 协作制补全 ----------
