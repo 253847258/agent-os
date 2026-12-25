@@ -1,0 +1,36 @@
+# ais-a2ad 服务契约草案（语义模型；实现走本地 socket JSON-RPC）
+# A2A 聚群网关：入站写操作默认拒绝，须本机管理员批准后下发 agentd。
+apiVersion: ais/contracts/v1
+kind: A2adAPI
+version: 0.1.0
+description: Agent OS A2A 聚群网关的接口语义（对齐 A2A 协议 AgentCard 概念）
+
+agentCard:
+  name: string            # 如 ai.agentos.<hostname>
+  description: string
+  url: string             # A2A 服务 URL（本阶段为 unix socket 占位）
+  version: string
+  capabilities:
+    - id: string          # 如 tasks.submit / tasks.status
+      description: string
+      required: bool
+  skills: [string]
+  publicKeyFingerprint: string  # Ed25519 公钥指纹（P2 验签锚点）
+
+rpc:
+  - getAgentCard() -> AgentCard
+  - sendTask(fromAgent, intent, ...) -> { approvalId, status: pending }  # 未信任成员 => Denied
+  - approveInbound(approvalId) -> { status: approved, dispatch }         # 批准后自动下发 agentd
+  - denyInbound(approvalId) -> { status: denied }
+  - getPending() -> { items: [InboundRequest] }
+  - getPeers() -> { items: [{ card, trusted }] }
+  - registerPeer(card, trusted) -> ok
+
+security:
+  # 安全红线（不可弱化）：
+  # 1. 未信任成员（无 Peer 记录或 trusted=false）的写操作 => Denied，不进审批队列。
+  # 2. 已信任成员的写操作 => Pending（默认拒绝），须本机管理员批准后才下发。
+  # 3. 只读白名单（tasks.status / cluster.members / getAgentCard）=> 直通。
+  # 4. 驳回后不可再批准；approval_id 幂等（重放安全）。
+  default: deny
+  audit: 所有入站请求与审批决策进宿主审计事件流（hash 链）。

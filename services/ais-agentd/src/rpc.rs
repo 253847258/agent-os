@@ -4,7 +4,7 @@
 // 已实现：submitTask / getStatus / requestApproval / grantApproval / cancelTask。
 // listEvents 待审计事件表落地（M5+ 证据包）后补。
 
-use crate::{AgentDaemon, SubmitError, TaskSpec, TaskStatus};
+use crate::{AgentDaemon, SubmitError, TaskSpec, TaskStatus, WaitPolicy};
 use ais_core::Budget;
 use ais_rpc::{RpcError, serve};
 use std::sync::{Arc, Mutex};
@@ -67,6 +67,35 @@ fn dispatch(
             d.transition(task_id, TaskStatus::Rejected)
                 .map_err(|e| rpc_err(&e))?;
             Ok(serde_json::json!({ "ok": true }))
+        }
+        // M7 任务图：子任务下派（parentTaskId + spec + policy/background）与全图查询。
+        "submitChildTask" => {
+            let parent = params.get("parentTaskId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 parentTaskId".into(),
+            })?;
+            let spec = parse_task_spec(params)?;
+            let policy = match params.get("policy").and_then(|v| v.as_str()).unwrap_or("allSettled") {
+                "allSettled" => WaitPolicy::AllSettled,
+                "failFast" => WaitPolicy::FailFast,
+                "any" => WaitPolicy::Any,
+                other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知等待策略：{other}") }),
+            };
+            let background = params.get("background").and_then(|v| v.as_bool()).unwrap_or(false);
+            let child = d.submit_child(parent, &spec, policy, background).map_err(|e| rpc_err(&e))?;
+            Ok(serde_json::json!({ "childTaskId": child }))
+        }
+        "getTaskGraph" => {
+            let nodes = d.task_graph().map_err(|e| rpc_err(&e))?;
+            Ok(serde_json::json!({
+                "nodes": nodes.iter().map(|n| serde_json::json!({
+                    "taskId": n.task_id,
+                    "status": status_name(n.status),
+                    "owner": n.owner,
+                    "policy": n.policy.map(|p| p.as_str()),
+                    "background": n.background,
+                })).collect::<Vec<_>>()
+            }))
         }
         other => Err(RpcError { code: "MethodNotFound".into(), message: format!("未知方法：{other}") }),
     }

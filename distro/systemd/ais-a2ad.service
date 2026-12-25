@@ -1,0 +1,30 @@
+# ais-a2ad.service — A2A 聚群网关（原升 Agent OS）
+# 发行版落盘 /etc/systemd/system/；专用低权限用户 ais。
+# 安全语义：入站写操作默认拒绝，须本机管理员经 consoled 批准后才会下发 agentd。
+
+[Unit]
+Description=Agent OS A2A Gateway (ais-a2ad)
+Documentation=file:/usr/share/doc/agent-os/README.md
+After=ais-agentd.service network.target
+Wants=network.target
+
+[Service]
+Type=simple
+User=ais
+Group=ais
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ais
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+Environment=AIS_A2AD_SOCK=/run/ais/a2ad.sock
+Environment=AIS_AGENTD_SOCK=/run/ais/agentd.sock
+ExecStart=/usr/lib/agent-os/ais-a2ad
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

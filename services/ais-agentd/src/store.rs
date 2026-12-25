@@ -9,7 +9,80 @@
 // 不存在「返回成功却未落盘」；返回 Err 则状态未推进。
 
 use ais_core::{Risk, TaskStatus};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// 子任务等待策略（借鉴 Pi Durable 的 `waiting` 语义：allSettled / failFast / any）。
+///
+/// 记录在父→子 owner 边上，由 [`AgentDaemon::parent_blocked`] 判定「父任务是否
+/// 被未完成子任务阻塞、是否应恢复、是否应中止其余子任务」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WaitPolicy {
+    /// 所有子任务终态后才放行父任务。
+    AllSettled,
+    /// 任一子任务失败/拒绝/回滚即放行父任务，并建议中止其余子任务。
+    FailFast,
+    /// 任一子任务终态即放行父任务。
+    Any,
+}
+
+impl WaitPolicy {
+    /// 稳定字符串标签（RPC/存储用，与 event.schema 风格一致）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WaitPolicy::AllSettled => "allSettled",
+            WaitPolicy::FailFast => "failFast",
+            WaitPolicy::Any => "any",
+        }
+    }
+
+    /// 从稳定标签还原（未知标签返回 None，向前兼容）。
+    /// 命名 `parse` 以避免与 `std::str::FromStr::from_str` 混淆。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "allSettled" => Some(WaitPolicy::AllSettled),
+            "failFast" => Some(WaitPolicy::FailFast),
+            "any" => Some(WaitPolicy::Any),
+            _ => None,
+        }
+    }
+}
+
+/// 父→子 owner 边（一个子任务如何挂在其父任务下）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildLink {
+    /// 子任务 id。
+    pub child_id: String,
+    /// 父任务 id（owner）。
+    pub parent_id: String,
+    /// 父任务的等待策略。
+    pub policy: WaitPolicy,
+    /// 后台子任务：父任务 abort/空闲等待不影响它（借鉴 Pi background task）。
+    pub background: bool,
+}
+
+/// 任务图节点（借鉴 Pi Durable `watchTaskGraph` 的节点语义）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskGraphNode {
+    pub task_id: String,
+    pub status: TaskStatus,
+    /// owner 父任务 id；None = 顶层任务（由对话/提交者直接拥有）。
+    pub owner: Option<String>,
+    /// 作为子任务时其父的等待策略；None = 顶层任务。
+    pub policy: Option<WaitPolicy>,
+    pub background: bool,
+}
+
+/// 父任务阻塞判定结果（由 [`AgentDaemon::parent_blocked`] 返回）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParentBlock {
+    /// 父任务是否被未终态子任务阻塞（true = 仍应等待）。
+    pub blocked: bool,
+    /// 是否应恢复父任务（策略已满足）。
+    pub resume: bool,
+    /// 是否应中止其余仍在运行的子任务（failFast 触发）。
+    pub abort_rest: bool,
+}
 
 /// 持久化背板抽象：M1 内存实现与 M2 SQLite 实现共同实现。
 /// 方法按「一状态变更一事务」设计；返回 Result 以接 F10 写失败。
@@ -35,6 +108,24 @@ pub trait TaskStore: Send + Sync {
 
     /// 审批通过后的 TTL 截止 wall-clock；None = 未批或已过期。
     fn approved_until(&self, task_id: &str) -> Option<u64>;
+
+    /// 记录父→子 owner 边（M7 任务图）。同一 child 重复 link 为幂等覆盖（崩溃重放安全）。
+    fn link_child(
+        &mut self,
+        parent_id: &str,
+        child_id: &str,
+        policy: WaitPolicy,
+        background: bool,
+    ) -> Result<(), StoreError>;
+
+    /// 某父任务的全部直接子任务边（按 link 顺序）。
+    fn get_children(&self, parent_id: &str) -> Vec<ChildLink>;
+
+    /// 某子任务的 owner 边；None = 顶层任务。
+    fn get_parent(&self, child_id: &str) -> Option<ChildLink>;
+
+    /// 全任务图快照：所有任务节点（含状态与 owner），供任务面板/编排器渲染。
+    fn task_graph(&self) -> Result<Vec<TaskGraphNode>, StoreError>;
 }
 
 /// `update_status` 的结果（乐观并发 + 审批守卫的合并判定）。
@@ -76,6 +167,8 @@ pub struct MemoryStore {
     idempotency: HashMap<String, String>,
     gated: HashMap<String, Risk>,
     approvals: HashMap<String, bool>,
+    /// M7 任务图：child_id → owner 边（parent/policy/background）。
+    links: HashMap<String, ChildLink>,
 }
 
 impl MemoryStore {
@@ -156,6 +249,59 @@ impl TaskStore for MemoryStore {
         // 内存版无 TTL：已批返回「无限大」以保持 is_approved 语义（bool 真值）。
         self.approvals.get(task_id).copied().filter(|&b| b).map(|_| u64::MAX)
     }
+
+    fn link_child(
+        &mut self,
+        parent_id: &str,
+        child_id: &str,
+        policy: WaitPolicy,
+        background: bool,
+    ) -> Result<(), StoreError> {
+        self.links.insert(
+            child_id.to_string(),
+            ChildLink {
+                child_id: child_id.to_string(),
+                parent_id: parent_id.to_string(),
+                policy,
+                background,
+            },
+        );
+        Ok(())
+    }
+
+    fn get_children(&self, parent_id: &str) -> Vec<ChildLink> {
+        let mut v: Vec<ChildLink> = self
+            .links
+            .values()
+            .filter(|l| l.parent_id == parent_id)
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| a.child_id.cmp(&b.child_id));
+        v
+    }
+
+    fn get_parent(&self, child_id: &str) -> Option<ChildLink> {
+        self.links.get(child_id).cloned()
+    }
+
+    fn task_graph(&self) -> Result<Vec<TaskGraphNode>, StoreError> {
+        let mut ids: Vec<String> = self.tasks.keys().cloned().collect();
+        ids.sort();
+        let nodes = ids
+            .into_iter()
+            .map(|task_id| {
+                let link = self.links.get(&task_id);
+                TaskGraphNode {
+                    status: self.tasks.get(&task_id).copied().unwrap_or(TaskStatus::Queued),
+                    owner: link.as_ref().map(|l| l.parent_id.clone()),
+                    policy: link.as_ref().map(|l| l.policy),
+                    background: link.as_ref().map(|l| l.background).unwrap_or(false),
+                    task_id,
+                }
+            })
+            .collect();
+        Ok(nodes)
+    }
 }
 
 /// SQLite WAL 背板：对齐 CHECKPOINT-DESIGN §3/§4 建表与事务语义。
@@ -212,7 +358,16 @@ impl SqliteStore {
                     expires_at_ms    INTEGER NOT NULL,
                     approver         TEXT,
                     FOREIGN KEY (task_id) REFERENCES tasks(task_id)
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS task_links (
+                    child_id     TEXT PRIMARY KEY,
+                    parent_id    TEXT NOT NULL,
+                    policy       TEXT NOT NULL,
+                    background   INTEGER NOT NULL,
+                    FOREIGN KEY (child_id)  REFERENCES tasks(task_id),
+                    FOREIGN KEY (parent_id) REFERENCES tasks(task_id)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);",
             )
             .map_err(|e| StoreError::Schema(format!("migrate: {e}")))
     }
@@ -353,9 +508,131 @@ impl TaskStore for SqliteStore {
             [task_id],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
         ) {
-            Ok((approved, expires)) if approved == 1 => Some(expires.max(0) as u64),
+            Ok((approved, expires)) => {
+                if approved == 1 {
+                    Some(expires.max(0) as u64)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
+    }
+
+    fn link_child(
+        &mut self,
+        parent_id: &str,
+        child_id: &str,
+        policy: WaitPolicy,
+        background: bool,
+    ) -> Result<(), StoreError> {
+        self.lock()?
+            .execute(
+                "INSERT INTO task_links (child_id, parent_id, policy, background)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(child_id) DO UPDATE SET
+                    parent_id = ?2, policy = ?3, background = ?4",
+                rusqlite::params![child_id, parent_id, policy.as_str(), background as i64],
+            )
+            .map_err(|e| StoreError::Io(format!("link_child: {e}")))?;
+        Ok(())
+    }
+
+    fn get_children(&self, parent_id: &str) -> Vec<ChildLink> {
+        let conn = match self.lock() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT child_id, parent_id, policy, background FROM task_links
+             WHERE parent_id = ?1 ORDER BY child_id",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([parent_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        });
+        match rows {
+            Ok(iter) => iter
+                .flatten()
+                .filter_map(|(child_id, parent_id, policy, bg)| {
+                    Some(ChildLink {
+                        child_id,
+                        parent_id,
+                        policy: WaitPolicy::parse(&policy)?,
+                        background: bg != 0,
+                    })
+                })
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn get_parent(&self, child_id: &str) -> Option<ChildLink> {
+        let conn = self.lock().ok()?;
+        conn.query_row(
+            "SELECT child_id, parent_id, policy, background FROM task_links WHERE child_id = ?1",
+            [child_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|(child_id, parent_id, policy, bg)| {
+            Some(ChildLink {
+                child_id,
+                parent_id,
+                policy: WaitPolicy::parse(&policy)?,
+                background: bg != 0,
+            })
+        })
+    }
+
+    fn task_graph(&self) -> Result<Vec<TaskGraphNode>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.task_id, t.task_status, l.parent_id, l.policy, l.background
+                 FROM tasks t LEFT JOIN task_links l ON l.child_id = t.task_id
+                 ORDER BY t.created_at_ms, t.task_id",
+            )
+            .map_err(|e| StoreError::Io(format!("task_graph: {e}")))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, Option<i64>>(4)?,
+                ))
+            })
+            .map_err(|e| StoreError::Io(format!("task_graph query: {e}")))?;
+        let mut nodes = Vec::new();
+        for row in rows.flatten() {
+            let (task_id, status, parent, policy, bg) = row;
+            nodes.push(TaskGraphNode {
+                status: parse_status(&status).unwrap_or(TaskStatus::Queued),
+                owner: parent.clone(),
+                policy: policy.as_deref().and_then(WaitPolicy::parse),
+                background: bg.map(|b| b != 0).unwrap_or(false),
+                task_id,
+            });
+        }
+        Ok(nodes)
     }
 }
 
@@ -452,5 +729,54 @@ mod tests {
             StatusUpdateOutcome::Stale { current: TaskStatus::Queued }
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sqlite_task_graph_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("ais-agentd-graph-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("g.sqlite3");
+        let _ = std::fs::remove_file(&path);
+
+        {
+            let mut s = SqliteStore::open(&path).unwrap();
+            s.load().unwrap();
+            s.insert_task("p1", "kp", None).unwrap();
+            s.insert_task("c1", "kc", None).unwrap();
+            s.link_child("p1", "c1", WaitPolicy::FailFast, false).unwrap();
+            let graph = s.task_graph().unwrap();
+            assert_eq!(graph.len(), 2);
+            let c1 = graph.iter().find(|n| n.task_id == "c1").unwrap();
+            assert_eq!(c1.owner.as_deref(), Some("p1"));
+            assert_eq!(c1.policy, Some(WaitPolicy::FailFast));
+        }
+        // 重启：owner 边与策略应恢复。
+        {
+            let mut s = SqliteStore::open(&path).unwrap();
+            s.load().unwrap();
+            let children = s.get_children("p1");
+            assert_eq!(children.len(), 1);
+            assert_eq!(children[0].child_id, "c1");
+            assert_eq!(children[0].policy, WaitPolicy::FailFast);
+            assert_eq!(s.get_parent("c1").unwrap().parent_id, "p1");
+            let graph = s.task_graph().unwrap();
+            assert_eq!(graph.len(), 2);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_store_task_graph_and_children() {
+        let mut s = MemoryStore::new();
+        s.insert_task("p1", "kp", None).unwrap();
+        s.insert_task("c1", "k1", None).unwrap();
+        s.insert_task("c2", "k2", None).unwrap();
+        s.link_child("p1", "c1", WaitPolicy::Any, false).unwrap();
+        s.link_child("p1", "c2", WaitPolicy::Any, true).unwrap();
+        assert_eq!(s.get_children("p1").len(), 2);
+        assert_eq!(s.get_parent("c1").unwrap().parent_id, "p1");
+        assert_eq!(s.get_parent("c2").unwrap().background, true);
+        let graph = s.task_graph().unwrap();
+        assert_eq!(graph.len(), 3);
     }
 }

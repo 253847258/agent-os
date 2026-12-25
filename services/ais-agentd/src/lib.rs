@@ -123,10 +123,12 @@ impl AgentDaemon {
             return Err(SubmitError::InvalidTransition(cur, to));
         }
         // 审批守卫：仅 gated 任务在 NeedsApproval → Executing 时拦截。
-        if cur == TaskStatus::NeedsApproval && to == TaskStatus::Executing && self.store.is_gated(task_id) {
-            if !self.is_approved(task_id) {
-                return Err(SubmitError::ApprovalRequired);
-            }
+        if cur == TaskStatus::NeedsApproval
+            && to == TaskStatus::Executing
+            && self.store.is_gated(task_id)
+            && !self.is_approved(task_id)
+        {
+            return Err(SubmitError::ApprovalRequired);
         }
         match self.store.update_status(task_id, cur, to) {
             Ok(StatusUpdateOutcome::Applied) => Ok(()),
@@ -164,7 +166,85 @@ impl AgentDaemon {
     pub fn status(&self, task_id: &str) -> Option<TaskStatus> {
         self.store.get_status(task_id)
     }
+
+    /// 提交子任务（M7 任务图，借鉴 Pi Durable 的 child tasks）：
+    /// 创建任务并记录父→子 owner 边（等待策略 + 后台标记）。
+    ///
+    /// 幂等：同一 idempotency_key 返回已有子任务 id，且 link 幂等覆盖（崩溃重放安全）。
+    pub fn submit_child(
+        &mut self,
+        parent_id: &str,
+        spec: &TaskSpec,
+        policy: store::WaitPolicy,
+        background: bool,
+    ) -> Result<String, SubmitError> {
+        let child = self.submit_inner(spec, None);
+        self.store
+            .link_child(parent_id, &child, policy, background)
+            .map_err(SubmitError::Store)?;
+        Ok(child)
+    }
+
+    /// 全任务图快照（借鉴 Pi Durable `watchTaskGraph`）：所有任务节点，
+    /// 含状态与 owner 边，供任务面板/编排器渲染。
+    pub fn task_graph(&self) -> Result<Vec<store::TaskGraphNode>, SubmitError> {
+        self.store.task_graph().map_err(SubmitError::Store)
+    }
+
+    /// 父任务阻塞判定（M7 等待策略语义）：
+    /// - 仅**非后台**子任务参与阻塞判定（后台子任务不阻塞父任务，对齐 Pi background task）；
+    /// - `AllSettled`：全部终态才恢复；
+    /// - `FailFast`：任一子任务失败/回滚/拒绝即恢复，且建议中止其余仍运行的子任务；
+    /// - `Any`：任一终态即恢复。
+    ///
+    /// 返回 `blocked`（父仍应等待）、`resume`（策略已满足，可推进父任务）、
+    /// `abort_rest`（failFast 触发，编排器应中止其余子任务）。
+    pub fn parent_blocked(&self, parent_id: &str) -> ParentBlock {
+        let children = self.store.get_children(parent_id);
+        // 无子任务：无从等待，不阻塞也不自动恢复。
+        if children.is_empty() {
+            return ParentBlock { blocked: false, resume: false, abort_rest: false };
+        }
+        // 仅非后台子任务参与判定。
+        let active: Vec<&store::ChildLink> = children.iter().filter(|c| !c.background).collect();
+        if active.is_empty() {
+            return ParentBlock { blocked: false, resume: false, abort_rest: false };
+        }
+        let statuses: Vec<TaskStatus> = active
+            .iter()
+            .map(|c| self.store.get_status(&c.child_id).unwrap_or(TaskStatus::Queued))
+            .collect();
+        let pending = statuses.iter().any(|s| !is_terminal(*s));
+        let failed = statuses.iter().any(|s| matches!(s, TaskStatus::Failed | TaskStatus::RolledBack | TaskStatus::Rejected));
+        let policy = active[0].policy;
+        let (blocked, resume, abort_rest) = match policy {
+            store::WaitPolicy::AllSettled => (pending, !pending, false),
+            store::WaitPolicy::FailFast => {
+                if failed {
+                    (false, true, pending)
+                } else {
+                    (pending, !pending, false)
+                }
+            }
+            store::WaitPolicy::Any => (statuses.iter().all(|s| !is_terminal(*s)), statuses.iter().any(|s| is_terminal(*s)), false),
+        };
+        ParentBlock { blocked, resume, abort_rest }
+    }
 }
+
+impl Default for AgentDaemon {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 终态判定（与 ais-core::TERMINAL 对齐；Expired 亦视为终态）。
+fn is_terminal(s: TaskStatus) -> bool {
+    use ais_core::TERMINAL;
+    TERMINAL.contains(&s) || matches!(s, TaskStatus::Expired)
+}
+
+pub use store::{ChildLink, ParentBlock, TaskGraphNode, WaitPolicy};
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -186,6 +266,130 @@ mod tests {
             host_fingerprint: "fp-test".into(),
             budget: Budget::default(),
         }
+    }
+
+    // ---------- M7 任务图 ----------
+
+    #[test]
+    fn submit_child_links_parent_and_is_idempotent() {
+        let mut d = AgentDaemon::new();
+        let parent = d.submit(&spec("p1", "kp"));
+        let c = d
+            .submit_child(&parent, &spec("c1", "kc"), WaitPolicy::AllSettled, false)
+            .unwrap();
+        assert_eq!(c, "c1");
+        // 幂等重放：同 key 返回同一子任务，link 幂等覆盖。
+        let c2 = d
+            .submit_child(&parent, &spec("c1-dup", "kc"), WaitPolicy::AllSettled, false)
+            .unwrap();
+        assert_eq!(c2, "c1");
+        // 图里有 owner 边。
+        let graph = d.task_graph().unwrap();
+        let node = graph.iter().find(|n| n.task_id == "c1").unwrap();
+        assert_eq!(node.owner.as_deref(), Some("p1"));
+        assert_eq!(node.policy, Some(WaitPolicy::AllSettled));
+        assert!(!node.background);
+    }
+
+    #[test]
+    fn task_graph_snapshot_has_status_and_top_level_owner_none() {
+        let mut d = AgentDaemon::new();
+        let top = d.submit(&spec("t1", "k1"));
+        let _ = d.submit_child(&top, &spec("c1", "k2"), WaitPolicy::Any, true).unwrap();
+        let _ = d.transition("c1", TaskStatus::Planning);
+        let graph = d.task_graph().unwrap();
+        assert_eq!(graph.len(), 2);
+        let top_node = graph.iter().find(|n| n.task_id == "t1").unwrap();
+        assert_eq!(top_node.owner, None);
+        assert_eq!(top_node.status, TaskStatus::Queued);
+        let c1 = graph.iter().find(|n| n.task_id == "c1").unwrap();
+        assert_eq!(c1.status, TaskStatus::Planning);
+        assert!(c1.background);
+        assert_eq!(c1.policy, Some(WaitPolicy::Any));
+    }
+
+    #[test]
+    fn parent_blocked_all_settled_waits_until_all_children_terminal() {
+        let mut d = AgentDaemon::new();
+        let p = d.submit(&spec("p1", "kp"));
+        let _ = d.submit_child(&p, &spec("c1", "k1"), WaitPolicy::AllSettled, false).unwrap();
+        let _ = d.submit_child(&p, &spec("c2", "k2"), WaitPolicy::AllSettled, false).unwrap();
+
+        // 两个子任务都非终态 → 阻塞。
+        let b = d.parent_blocked(&p);
+        assert!(b.blocked && !b.resume && !b.abort_rest);
+
+        // c1 完成，c2 仍在 → 仍阻塞。
+        let _ = d.transition("c1", TaskStatus::Planning);
+        let _ = d.transition("c1", TaskStatus::NeedsApproval);
+        let _ = d.transition("c1", TaskStatus::Executing);
+        let _ = d.transition("c1", TaskStatus::Verifying);
+        let _ = d.transition("c1", TaskStatus::Completed);
+        let b = d.parent_blocked(&p);
+        assert!(b.blocked && !b.resume);
+
+        // c2 也完成 → 恢复，不中止任何东西。
+        let _ = d.transition("c2", TaskStatus::Planning);
+        let _ = d.transition("c2", TaskStatus::NeedsApproval);
+        let _ = d.transition("c2", TaskStatus::Executing);
+        let _ = d.transition("c2", TaskStatus::Verifying);
+        let _ = d.transition("c2", TaskStatus::Completed);
+        let b = d.parent_blocked(&p);
+        assert!(!b.blocked && b.resume && !b.abort_rest);
+    }
+
+    #[test]
+    fn parent_blocked_fail_fast_aborts_rest_on_child_failure() {
+        let mut d = AgentDaemon::new();
+        let p = d.submit(&spec("p1", "kp"));
+        let _ = d.submit_child(&p, &spec("c1", "k1"), WaitPolicy::FailFast, false).unwrap();
+        let _ = d.submit_child(&p, &spec("c2", "k2"), WaitPolicy::FailFast, false).unwrap();
+
+        // c1 失败（Queued→Planning→...→Failed 需经 Executing）。
+        for (_, to) in [
+            (TaskStatus::Queued, TaskStatus::Planning),
+            (TaskStatus::Planning, TaskStatus::NeedsApproval),
+            (TaskStatus::NeedsApproval, TaskStatus::Executing),
+            (TaskStatus::Executing, TaskStatus::Failed),
+        ] {
+            let _ = d.transition("c1", to);
+        }
+        let b = d.parent_blocked(&p);
+        assert!(!b.blocked && b.resume && b.abort_rest, "failFast 应恢复并建议中止其余");
+    }
+
+    #[test]
+    fn parent_blocked_any_resumes_on_first_terminal() {
+        let mut d = AgentDaemon::new();
+        let p = d.submit(&spec("p1", "kp"));
+        let _ = d.submit_child(&p, &spec("c1", "k1"), WaitPolicy::Any, false).unwrap();
+        let _ = d.submit_child(&p, &spec("c2", "k2"), WaitPolicy::Any, false).unwrap();
+
+        assert!(d.parent_blocked(&p).blocked);
+        let _ = d.transition("c2", TaskStatus::Planning);
+        let _ = d.transition("c2", TaskStatus::NeedsApproval);
+        let _ = d.transition("c2", TaskStatus::Executing);
+        let _ = d.transition("c2", TaskStatus::Verifying);
+        let _ = d.transition("c2", TaskStatus::Completed);
+        let b = d.parent_blocked(&p);
+        assert!(!b.blocked && b.resume && !b.abort_rest);
+    }
+
+    #[test]
+    fn background_children_do_not_block_parent() {
+        let mut d = AgentDaemon::new();
+        let p = d.submit(&spec("p1", "kp"));
+        let _ = d.submit_child(&p, &spec("bg", "kb"), WaitPolicy::AllSettled, true).unwrap();
+        let b = d.parent_blocked(&p);
+        assert!(!b.blocked && !b.resume, "后台子任务不阻塞父任务");
+    }
+
+    #[test]
+    fn no_children_means_no_block() {
+        let mut d = AgentDaemon::new();
+        let p = d.submit(&spec("p1", "kp"));
+        let b = d.parent_blocked(&p);
+        assert!(!b.blocked && !b.resume && !b.abort_rest);
     }
 
     #[test]

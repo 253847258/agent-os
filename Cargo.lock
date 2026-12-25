@@ -22,6 +22,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ais-a2ad"
+version = "0.1.0"
+dependencies = [
+ "ais-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ais-agentd"
 version = "0.1.0"
 dependencies = [
