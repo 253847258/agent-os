@@ -261,7 +261,7 @@ impl AgentDaemon {
         if !spec.tools.is_empty() {
             self.tools
                 .validate_toolset(&spec.tools)
-                .map_err(|e| BotError::NotFound(format!("工具集非法：{e}")))?;
+                .map_err(|e| BotError::NotFound(format!("BOT 创建被拒：工具集非法：{e}")))?;
         }
         // 先建 anchor 任务（幂等键 = bot-anchor-{name}），注册时携带其 id。
         let anchor_spec = TaskSpec {

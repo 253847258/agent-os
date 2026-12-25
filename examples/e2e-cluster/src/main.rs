@@ -149,19 +149,74 @@ fn step_a2ad(agentd_sock: &str) {
     }
 }
 
-/// 步骤 5：汇总断言（测试用；演示模式仅打印）。
+/// 步骤 5：Pi 复刻全景 —— BOT + 工具白名单 + skills + actor 权限域（M9-P1/P3/P5 纵切）。
+fn step_bot(agentd_sock: &str, policyd_sock: &str) {
+    // 1) 工具注册 + 信任（未信任工具不可用于 BOT）。
+    ais_rpc::call(agentd_sock, "registerTool", serde_json::json!({
+        "tool": { "name": "shell", "description": "执行服务器 shell 命令", "parameters": { "type": "object" }, "risk": "L2" }
+    })).expect("registerTool");
+    let denied = ais_rpc::call(agentd_sock, "createBot", serde_json::json!({
+        "name": "ops-bot", "tools": ["shell"], "riskBudget": "L2"
+    })).expect_err("未信任工具应拒绝 createBot");
+    println!("[5.bot] 未信任工具创建 BOT → 拒绝（{denied}）");
+    ais_rpc::call(agentd_sock, "trustTool", serde_json::json!({"name": "shell"})).unwrap();
+    let r = ais_rpc::call(agentd_sock, "createBot", serde_json::json!({
+        "name": "ops-bot", "tools": ["shell"], "riskBudget": "L2"
+    })).unwrap();
+    let bot_id = r["botId"].as_str().unwrap().to_string();
+    println!("[5.bot] 信任工具后创建 BOT → {bot_id}");
+
+    // 2) 权限域越界：L3 消息被拒。
+    let err = ais_rpc::call(agentd_sock, "botMessage", serde_json::json!({
+        "botId": bot_id, "requestId": "r1", "input": "rm -rf /", "risk": "L3"
+    })).unwrap_err();
+    println!("[5.bot] L3 消息 → 越界拒绝（{err}）");
+
+    // 3) 正常消息 + 动态子智能体（后台）。
+    let r = ais_rpc::call(agentd_sock, "botMessage", serde_json::json!({
+        "botId": bot_id, "requestId": "r2", "input": "清理老日志", "risk": "L1"
+    })).unwrap();
+    println!("[5.bot] 消息 → {}", r["taskId"]);
+    let r = ais_rpc::call(agentd_sock, "spawnSubagent", serde_json::json!({
+        "botId": bot_id, "id": "sub-1", "idempotencyKey": "sk1", "intent": "后台巡检", "role": "bot-sub",
+        "risk": "L1", "background": true
+    })).unwrap();
+    println!("[5.bot] 后台子智能体 → {}", r["childTaskId"]);
+
+    // 4) skills 注册 + 信任 + 匹配。
+    ais_rpc::call(agentd_sock, "registerSkill", serde_json::json!({
+        "skillMd": "---\nname: server-ops\ndescription: 在服务器上运行 shell 命令，用于部署与维护。\n---\n技能正文"
+    })).unwrap();
+    let before = ais_rpc::call(agentd_sock, "matchSkills", serde_json::json!({"text": "部署 nginx 到服务器"})).unwrap();
+    assert!(before["matches"].as_array().unwrap().is_empty(), "未信任技能不匹配");
+    ais_rpc::call(agentd_sock, "trustSkill", serde_json::json!({"name": "server-ops"})).unwrap();
+    let after = ais_rpc::call(agentd_sock, "matchSkills", serde_json::json!({"text": "部署 nginx 到服务器"})).unwrap();
+    println!("[5.bot] 技能信任后匹配 → {:?}", after["matches"]);
+
+    // 5) policyd actor 权限域（纵深防御第二层）。
+    ais_rpc::call(policyd_sock, "setActorBudget", serde_json::json!({"actor": format!("bot:{bot_id}"), "risk": "L2"})).unwrap();
+    let r = ais_rpc::call(policyd_sock, "checkActorRisk", serde_json::json!({"actor": format!("bot:{bot_id}"), "risk": "L3"})).unwrap();
+    assert_eq!(r["allowed"], false, "policyd 越界拒绝");
+    let r = ais_rpc::call(policyd_sock, "checkActorRisk", serde_json::json!({"actor": format!("bot:{bot_id}"), "risk": "L1"})).unwrap();
+    assert_eq!(r["allowed"], true);
+    println!("[5.bot] policyd actor 权限域 → L3 拒 / L1 放行 ✓");
+}
+
+/// 步骤 6：汇总断言（测试用；演示模式仅打印）。
 fn run_all(tmp: &std::path::Path) {
     let (agentd_sock, h1) = serve("agentd", tmp, |s| ais_agentd::rpc::serve_rpc(ais_agentd::AgentDaemon::new(), &s));
     let (infrad_sock, h2) = serve("infrad", tmp, |s| ais_infrad::rpc::serve_rpc(ais_infrad::InfraDaemon::new(), &s));
     let (ssh_sock, h3) = serve("sshguard", tmp, |s| ais_sshguard::rpc::serve_rpc(ais_sshguard::CommandGuard::new(), &s));
+    let (policyd_sock, h4) = serve("policyd", tmp, |s| ais_policyd::rpc::serve_rpc(ais_policyd::ApprovalGate::new(), &s));
 
     step_infrad(&infrad_sock);
     step_agentd(&agentd_sock);
     step_sshguard(&ssh_sock);
     step_a2ad(&agentd_sock);
+    step_bot(&agentd_sock, &policyd_sock);
 
-    println!("\n==== 全链路完成：infrad(计划) → agentd(任务图) → sshguard(命令审批) → a2ad(验签下发) ====");
-    for h in [h1, h2, h3] {
+    println!("\n==== 全链路完成：infrad(计划) → agentd(任务图+BOT+skills+工具) → sshguard(命令审批) → a2ad(验签下发) → policyd(actor 预算) ====");
+    for h in [h1, h2, h3, h4] {
         let _ = h;
     }
 }

@@ -339,6 +339,7 @@ dependencies = [
  "ais-agentd",
  "ais-core",
  "ais-infrad",
+ "ais-policyd",
  "ais-rpc",
  "ais-sshguard",
  "serde_json",
