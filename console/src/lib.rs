@@ -278,8 +278,8 @@ impl ConsoleState {
     /// 返回按级别降序（更严重在前）的通知；同级保持插入顺序（稳定排序）。
     pub fn notifications(&self) -> Vec<&Notification> {
         let mut v: Vec<&Notification> = self.notifications.iter().collect();
-        // sort_by 是稳定排序：比较仅基于 level，等值保持原相对顺序。
-        v.sort_by(|a, b| b.level.cmp(&a.level));
+        // sort_by_key + Reverse：稳定降序（同级保持插入顺序）。
+        v.sort_by_key(|a| std::cmp::Reverse(a.level));
         v
     }
 }

@@ -23,9 +23,13 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// 以默认 socket 路径构造。
+    /// 以默认 socket 路径构造（可经 `AIS_AGENTD_SOCK` 环境变量覆盖）。
     pub fn new() -> Self {
-        Self::with_socket(DEFAULT_SOCKET.to_string())
+        let socket = std::env::var("AIS_AGENTD_SOCK")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| DEFAULT_SOCKET.to_string());
+        Self::with_socket(socket)
     }
 
     /// 以自定义 socket 路径构造（测试 / 多实例场景）。
@@ -103,6 +107,49 @@ impl Backend {
                 "signature": signature,
             }),
         )
+    }
+
+    // ---------- M9-P4 终端能力：BOT / skills / 任务图（print & JSON 模式数据源） ----------
+
+    /// 列出全部 BOT（print/JSON 模式的 `bots` 子命令）。
+    pub fn list_bots(&self) -> Result<Value, String> {
+        ais_rpc::call(&self.socket, "listBots", json!({}))
+    }
+
+    /// 列出全部技能（`skills` 子命令）。
+    pub fn list_skills(&self) -> Result<Value, String> {
+        ais_rpc::call(&self.socket, "listSkills", json!({}))
+    }
+
+    /// 任务图快照（`tasks` 子命令）。
+    pub fn task_graph(&self) -> Result<Value, String> {
+        ais_rpc::call(&self.socket, "getTaskGraph", json!({}))
+    }
+
+    /// 向 BOT 提消息（`bot <id> <input>` 子命令）。
+    pub fn bot_message(&self, bot_id: &str, request_id: &str, input: &str) -> Result<String, String> {
+        let r = ais_rpc::call(
+            &self.socket,
+            "botMessage",
+            json!({ "botId": bot_id, "requestId": request_id, "input": input, "risk": "L1" }),
+        )?;
+        r.get("taskId")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .ok_or_else(|| "botMessage 响应缺少 taskId".to_string())
+    }
+
+    /// 创建 BOT（`bot new <name>` 子命令）。
+    pub fn create_bot(&self, name: &str, risk_budget: &str) -> Result<String, String> {
+        let r = ais_rpc::call(
+            &self.socket,
+            "createBot",
+            json!({ "name": name, "riskBudget": risk_budget }),
+        )?;
+        r.get("botId")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
+            .ok_or_else(|| "createBot 响应缺少 botId".to_string())
     }
 }
 
