@@ -5,6 +5,7 @@
 //!
 //! 仅在 `--features gtk4` 下编译。
 
+use gtk4::prelude::*;
 use ais_console::ConsoleState;
 // `state` 是 crate 级模块（main.rs 声明）；本文件在 `ui::timeline`，
 // `super::super::state` 即 `crate::state`。

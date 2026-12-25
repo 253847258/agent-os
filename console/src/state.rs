@@ -18,6 +18,10 @@
 // 仅消费 `timeline_row`；加 allow(dead_code) 避免警告（与 backend.rs 同策略）。
 #![allow(dead_code)]
 
+// gtk4 的多数方法（set_margin_top/add_css_class/append/set_child/set_activatable 等）
+// 都是 prelude 里的 trait 方法，必须显式 import（否则 E0599）。
+use gtk4::prelude::*;
+
 // lib crate（ais_console）提供纯数据模型（TimelineEvent / ApprovalCard / Notification …）。
 // state/ui 是 bin（main.rs）的 crate 级模块；用 crate 名 `ais_console::` 引用 lib 类型，
 // 而非 `crate::`（`crate::` 指向 bin crate root，其中并无这些数据模型）。

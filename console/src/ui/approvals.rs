@@ -6,6 +6,7 @@
 //!
 //! 仅在 `--features gtk4` 下编译。
 
+use gtk4::prelude::*;
 use ais_console::ConsoleState;
 
 /// 构建审批视图：待审批卡列表（每卡附「批准/驳回」按钮）。
