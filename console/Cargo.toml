@@ -30,3 +30,10 @@ serde_json = "1"
 gtk4 = { version = "0.9", optional = true, default-features = false, features = ["v4_12"] }
 libadwaita = { version = "0.7", optional = true }
 glib = { version = "0.20", optional = true }
+
+[dev-dependencies]
+ais-agentd = { path = "../services/ais-agentd" }
+ais-sshguard = { path = "../services/ais-sshguard" }
+ais-a2ad = { path = "../services/ais-a2ad" }
+ais-infrad = { path = "../services/ais-infrad" }
+ais-alertd = { path = "../services/ais-alertd" }

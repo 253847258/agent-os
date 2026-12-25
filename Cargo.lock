@@ -57,7 +57,12 @@ dependencies = [
 name = "ais-console"
 version = "0.1.0"
 dependencies = [
+ "ais-a2ad",
+ "ais-agentd",
+ "ais-alertd",
+ "ais-infrad",
  "ais-rpc",
+ "ais-sshguard",
  "glib",
  "gtk4",
  "libadwaita",

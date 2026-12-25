@@ -16,6 +16,9 @@ mod backend;
 // CLI 模式（M9-P4 终端能力：print/JSON/查询/BOT，不依赖 gtk4，全平台可用）。
 mod cli;
 
+// 五源审批聚合（M9-P5 审批中心数据层，纯逻辑不依赖 gtk4）。
+pub mod aggregator;
+
 // gtk4 开启时编译真正的 GUI 入口。
 // `state`（数据模型→行渲染）与 `ui`（三视图）作为 crate 级模块声明于此，
 // 使 `state.rs` / `ui/*.rs` 与 main.rs 同处 console/src/ 下（Rust 模块路径规则：
