@@ -26,6 +26,29 @@ fn dispatch(
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     match method {
+        // M9-P5 actor 权限域（BOT 纵深防御）。
+        "setActorBudget" => {
+            let actor = str_field(params, "actor")?;
+            let risk = match str_field(params, "risk")? {
+                "L0" => ais_core::Risk::L0, "L1" => ais_core::Risk::L1,
+                "L2" => ais_core::Risk::L2, "L3" => ais_core::Risk::L3,
+                other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险：{other}") }),
+            };
+            g.set_actor_budget(actor, risk);
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "checkActorRisk" => {
+            let actor = str_field(params, "actor")?;
+            let risk = match str_field(params, "risk")? {
+                "L0" => ais_core::Risk::L0, "L1" => ais_core::Risk::L1,
+                "L2" => ais_core::Risk::L2, "L3" => ais_core::Risk::L3,
+                other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险：{other}") }),
+            };
+            match g.check_actor_risk(actor, risk) {
+                Ok(()) => Ok(serde_json::json!({ "allowed": true })),
+                Err(e) => Ok(serde_json::json!({ "allowed": false, "reason": format!("{e:?}") })),
+            }
+        }
         "checkBinding" => {
             let req = parse_request(params)?;
             let plan_hash = str_field(params, "planHash")?;

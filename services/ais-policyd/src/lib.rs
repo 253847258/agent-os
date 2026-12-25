@@ -45,6 +45,8 @@ pub enum VerifyError {
     InvalidSignature,
     InsufficientApprovals { have: usize, need: u8 },
     DuplicateApprover,
+    /// 发起者（BOT/actor）权限域越界：请求风险高于其登记的预算。
+    RiskOverActorBudget { actor: String, risk: String, budget: String },
 }
 
 /// 审批状态机：收集授予，校验后给出是否放行。
@@ -53,6 +55,27 @@ pub struct ApprovalGate {
     /// 已消费的 (nonce, approver)（防重放：同一审批人对同一 nonce 只能验证一次，
     /// 但不同审批人对同一请求 nonce 各可验证一次——这是双人审批的正常流程）。
     consumed_nonces: HashSet<(String, String)>,
+    /// 发起者权限域（M9-P5）：actor 名（如 bot:ops-bot）→ 风险预算数值。
+    /// 未登记的 actor 不受限（向后兼容；只有登记了的 BOT 被约束）。
+    actor_budgets: std::collections::HashMap<String, u32>,
+}
+
+fn risk_level(r: ais_core::Risk) -> u32 {
+    match r {
+        ais_core::Risk::L0 => 0,
+        ais_core::Risk::L1 => 1,
+        ais_core::Risk::L2 => 2,
+        ais_core::Risk::L3 => 3,
+    }
+}
+
+fn risk_name(r: ais_core::Risk) -> &'static str {
+    match r {
+        ais_core::Risk::L0 => "L0",
+        ais_core::Risk::L1 => "L1",
+        ais_core::Risk::L2 => "L2",
+        ais_core::Risk::L3 => "L3",
+    }
 }
 
 impl ApprovalGate {
@@ -121,6 +144,33 @@ impl ApprovalGate {
             return Err(VerifyError::InsufficientApprovals { have: grants.len(), need: req.approvals_required });
         }
         Ok(())
+    }
+
+    /// 登记发起者权限域（M9-P5：BOT 注册时由编排器调用）。
+    /// `actor` 形如 `bot:ops-bot`；预算为该 actor 可发起的最高风险。
+    pub fn set_actor_budget(&mut self, actor: &str, budget: ais_core::Risk) {
+        self.actor_budgets.insert(actor.to_string(), risk_level(budget));
+    }
+
+    /// 校验发起者权限域：登记了预算的 actor，其请求风险不得越界
+    /// （纵深防御：agentd 已按 BOT risk_budget 拒绝，policyd 再查一层）。
+    /// 未登记的 actor 不受限（向后兼容）。
+    pub fn check_actor_risk(
+        &self,
+        actor: &str,
+        risk: ais_core::Risk,
+    ) -> Result<(), VerifyError> {
+        match self.actor_budgets.get(actor) {
+            Some(budget) if risk_level(risk) > *budget => Err(VerifyError::RiskOverActorBudget {
+                actor: actor.to_string(),
+                risk: risk_name(risk).to_string(),
+                budget: match *budget {
+                    0 => "L0", 1 => "L1", 2 => "L2", _ => "L3",
+                }
+                .to_string(),
+            }),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -335,5 +385,43 @@ mod tests {
                 Err(VerifyError::InsufficientApprovals { have: 0, need: 2 })
             );
         }
+    }
+
+    // ---------- M9-P5 actor 权限域（BOT 纵深防御） ----------
+
+    #[test]
+    fn actor_budget_blocks_over_risk() {
+        let mut g = ApprovalGate::new();
+        g.set_actor_budget("bot:ops-bot", ais_core::Risk::L2);
+        // L1/L2 放行。
+        assert!(g.check_actor_risk("bot:ops-bot", ais_core::Risk::L1).is_ok());
+        assert!(g.check_actor_risk("bot:ops-bot", ais_core::Risk::L2).is_ok());
+        // L3 越界拒绝。
+        assert_eq!(
+            g.check_actor_risk("bot:ops-bot", ais_core::Risk::L3),
+            Err(VerifyError::RiskOverActorBudget {
+                actor: "bot:ops-bot".into(),
+                risk: "L3".into(),
+                budget: "L2".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn unregistered_actor_is_unrestricted() {
+        let g = ApprovalGate::new();
+        // 未登记 actor 不受限（向后兼容；只有登记了的 BOT 被约束）。
+        assert!(g.check_actor_risk("user:alice", ais_core::Risk::L3).is_ok());
+        assert!(g.check_actor_risk("system:cron", ais_core::Risk::L3).is_ok());
+    }
+
+    #[test]
+    fn actor_budget_can_be_raised() {
+        let mut g = ApprovalGate::new();
+        g.set_actor_budget("bot:ops-bot", ais_core::Risk::L2);
+        assert!(g.check_actor_risk("bot:ops-bot", ais_core::Risk::L3).is_err());
+        // 管理员升级预算 → 放行。
+        g.set_actor_budget("bot:ops-bot", ais_core::Risk::L3);
+        assert!(g.check_actor_risk("bot:ops-bot", ais_core::Risk::L3).is_ok());
     }
 }
