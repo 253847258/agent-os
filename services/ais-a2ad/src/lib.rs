@@ -198,6 +198,17 @@ impl InboundGate {
     }
 }
 
+/// 出站请求登记项（本机向群成员发任务，同样默认拒绝：须本机管理员批准）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundRequest {
+    pub approval_id: String,
+    /// 目标群成员（Card 名）。
+    pub to_agent: String,
+    pub method: String,
+    pub params: serde_json::Value,
+    pub decision: Decision,
+}
+
 /// 群成员（信任表条目）：对方 AgentCard + 信任状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Peer {
@@ -217,11 +228,21 @@ pub struct A2aDaemon {
     gate: InboundGate,
     peers: HashMap<String, Peer>, // key = agent 名（Card.name）
     approval_seq: u64,
+    /// 出站请求队列（本机 → 群成员，同样默认拒绝）。
+    outbound: HashMap<String, OutboundRequest>,
+    outbound_seq: u64,
 }
 
 impl A2aDaemon {
     pub fn new(card: AgentCard) -> Self {
-        A2aDaemon { card, gate: InboundGate::new(), peers: HashMap::new(), approval_seq: 0 }
+        A2aDaemon {
+            card,
+            gate: InboundGate::new(),
+            peers: HashMap::new(),
+            approval_seq: 0,
+            outbound: HashMap::new(),
+            outbound_seq: 0,
+        }
     }
 
     /// 本机身份卡。
@@ -285,6 +306,72 @@ impl A2aDaemon {
         let mut v: Vec<&Peer> = self.peers.values().collect();
         v.sort_by(|a, b| a.card.name.cmp(&b.card.name));
         v
+    }
+
+    /// 出站：本机向群成员发起任务（「未批不通信」的出站半边）。
+    ///
+    /// - 目标成员不存在或未信任 → `Denied`（不进审批队列）；
+    /// - 已信任成员 → `Pending`（默认拒绝，须本机管理员批准后才执行调用）。
+    pub fn outbound(
+        &mut self,
+        to_agent: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Decision {
+        let trusted = self.peers.get(to_agent).map(|p| p.trusted).unwrap_or(false);
+        if !trusted {
+            return Decision::Denied;
+        }
+        self.outbound_seq += 1;
+        let approval_id = format!("a2a-outbound-{}", self.outbound_seq);
+        self.outbound.insert(
+            approval_id.clone(),
+            OutboundRequest {
+                approval_id: approval_id.clone(),
+                to_agent: to_agent.to_string(),
+                method: method.to_string(),
+                params,
+                decision: Decision::Pending { approval_id: approval_id.clone() },
+            },
+        );
+        Decision::Pending { approval_id }
+    }
+
+    /// 批准出站请求；批准后由 RPC 层执行对 peer 的调用。
+    pub fn approve_outbound(&mut self, approval_id: &str) -> Decision {
+        match self.outbound.get_mut(approval_id) {
+            Some(req) => {
+                if matches!(req.decision, Decision::Pending { .. }) {
+                    req.decision = Decision::Approved;
+                }
+                req.decision.clone()
+            }
+            None => Decision::Denied,
+        }
+    }
+
+    /// 驳回出站请求；驳回后不可再批准。
+    pub fn deny_outbound(&mut self, approval_id: &str) -> Decision {
+        match self.outbound.get_mut(approval_id) {
+            Some(req) => {
+                req.decision = Decision::Denied;
+                req.decision.clone()
+            }
+            None => Decision::Denied,
+        }
+    }
+
+    /// 待审批的出站队列（consoled 审批卡数据源）。
+    pub fn outbound_pending(&self) -> Vec<&OutboundRequest> {
+        self.outbound
+            .values()
+            .filter(|r| matches!(r.decision, Decision::Pending { .. }))
+            .collect()
+    }
+
+    /// 按 approval_id 取出站登记项（含已批/已驳）。
+    pub fn get_outbound(&self, approval_id: &str) -> Option<&OutboundRequest> {
+        self.outbound.get(approval_id)
     }
 }
 
@@ -382,5 +469,50 @@ mod tests {
         d.register_peer(card("alpha"), true);
         let names: Vec<&str> = d.peers().iter().map(|p| p.card.name.as_str()).collect();
         assert_eq!(names, vec!["alpha", "zeta"]);
+    }
+
+    // ---------- 出站（未批不通信的出站半边） ----------
+
+    #[test]
+    fn outbound_to_untrusted_peer_is_denied() {
+        let mut d = A2aDaemon::new(card("me"));
+        assert_eq!(
+            d.outbound("stranger", "sendTask", serde_json::json!({"intent": "x"})),
+            Decision::Denied
+        );
+        assert!(d.outbound_pending().is_empty());
+    }
+
+    #[test]
+    fn outbound_to_trusted_peer_is_pending_then_approvable() {
+        let mut d = A2aDaemon::new(card("me"));
+        d.register_peer(card("peer-a"), true);
+
+        let decision = d.outbound("peer-a", "sendTask", serde_json::json!({"intent": "部署 nginx"}));
+        let approval_id = match decision {
+            Decision::Pending { approval_id } => approval_id,
+            other => panic!("应为 Pending，实际 {other:?}"),
+        };
+        assert_eq!(d.outbound_pending().len(), 1);
+        assert_eq!(d.outbound_pending()[0].to_agent, "peer-a");
+
+        // 批准前：执行侧必须仍不可调用（语义：未批不通信）。
+        assert!(!matches!(d.get_outbound(&approval_id).map(|r| &r.decision), Some(Decision::Approved)));
+
+        assert_eq!(d.approve_outbound(&approval_id), Decision::Approved);
+        assert!(d.outbound_pending().is_empty());
+    }
+
+    #[test]
+    fn outbound_denied_cannot_be_approved_later() {
+        let mut d = A2aDaemon::new(card("me"));
+        d.register_peer(card("peer-a"), true);
+        let decision = d.outbound("peer-a", "sendTask", serde_json::json!({}));
+        let approval_id = match decision {
+            Decision::Pending { approval_id } => approval_id,
+            other => panic!("应为 Pending，实际 {other:?}"),
+        };
+        assert_eq!(d.deny_outbound(&approval_id), Decision::Denied);
+        assert_eq!(d.approve_outbound(&approval_id), Decision::Denied);
     }
 }

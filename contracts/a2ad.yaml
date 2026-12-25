@@ -25,6 +25,11 @@ rpc:
   - getPending() -> { items: [InboundRequest] }
   - getPeers() -> { items: [{ card, trusted }] }
   - registerPeer(card, trusted) -> ok
+  # 出站（本机 -> 群成员）：对称默认拒绝，须本机管理员批准后才调用 peer。
+  - sendTaskTo(toAgent, params) -> { outboundId, status: pending }       # 未信任目标 => Denied
+  - approveOutbound(outboundId) -> { status: approved, dispatch }        # 批准后调用 peer socket
+  - denyOutbound(outboundId) -> { status: denied }
+  - getOutboundPending() -> { items: [OutboundRequest] }
 
 security:
   # 安全红线（不可弱化）：

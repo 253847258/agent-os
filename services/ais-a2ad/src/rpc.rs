@@ -106,6 +106,53 @@ fn dispatch(
             d.register_peer(card, trusted);
             Ok(serde_json::json!({ "ok": true }))
         }
+        // 出站：本机 → 群成员（同样默认拒绝：未批不通信）。
+        "sendTaskTo" => {
+            let to_agent = str_param(params, "toAgent")?;
+            let inner = params.get("params").cloned().unwrap_or(serde_json::json!({}));
+            match d.outbound(to_agent, "sendTask", inner) {
+                Decision::Pending { approval_id } => {
+                    Ok(serde_json::json!({ "outboundId": approval_id, "status": "pending" }))
+                }
+                Decision::Denied => Err(RpcError {
+                    code: "Denied".into(),
+                    message: "目标成员不存在或未信任：出站请求被拒绝（未批不通信）".into(),
+                }),
+                other => Err(RpcError { code: "InvalidState".into(), message: format!("意外判定：{other:?}") }),
+            }
+        }
+        "approveOutbound" => {
+            let approval_id = str_param(params, "approvalId")?;
+            match d.approve_outbound(approval_id) {
+                Decision::Approved => {
+                    let result = dispatch_outbound(d, approval_id);
+                    Ok(serde_json::json!({ "status": "approved", "dispatch": result }))
+                }
+                Decision::Denied => Err(RpcError {
+                    code: "Denied".into(),
+                    message: "该出站请求已被驳回或不存在，不可批准".into(),
+                }),
+                other => Err(RpcError { code: "InvalidState".into(), message: format!("不可批准：{other:?}") }),
+            }
+        }
+        "denyOutbound" => {
+            let approval_id = str_param(params, "approvalId")?;
+            match d.deny_outbound(approval_id) {
+                Decision::Denied => Ok(serde_json::json!({ "status": "denied" })),
+                _ => Err(RpcError { code: "InvalidState".into(), message: "驳回失败".into() }),
+            }
+        }
+        "getOutboundPending" => {
+            let pending = d.outbound_pending();
+            Ok(serde_json::json!({
+                "items": pending.iter().map(|r| serde_json::json!({
+                    "outboundId": r.approval_id,
+                    "toAgent": r.to_agent,
+                    "method": r.method,
+                    "params": r.params,
+                })).collect::<Vec<_>>()
+            }))
+        }
         other => Err(RpcError { code: "MethodNotFound".into(), message: format!("未知方法：{other}") }),
     }
 }
@@ -121,6 +168,30 @@ fn dispatch_to_agentd(d: &A2aDaemon, agentd_sock: &str, approval_id: &str) -> se
             }
         }
         None => serde_json::json!({ "dispatched": false, "error": "入站登记项不存在" }),
+    }
+}
+
+/// 批准后把出站请求调用到目标 peer 的 A2A socket（card.url，unix: 前缀为占位）。
+fn dispatch_outbound(d: &A2aDaemon, approval_id: &str) -> serde_json::Value {
+    let req = match d.get_outbound(approval_id) {
+        Some(r) => r,
+        None => return serde_json::json!({ "dispatched": false, "error": "出站登记项不存在" }),
+    };
+    let to_agent = req.to_agent.clone();
+    // 注入本机身份：对端入站守卫以此判定信任关系。
+    let mut params = req.params.clone();
+    params["fromAgent"] = serde_json::Value::String(d.card().name.clone());
+    let peers = d.peers();
+    let peer = match peers.iter().find(|p| p.card.name == to_agent) {
+        Some(p) => *p,
+        None => return serde_json::json!({ "dispatched": false, "error": "目标成员不在信任表" }),
+    };
+    // card.url 为 "unix:/path" 占位（HTTP 阶段替换为 A2A URL）。
+    let url = peer.card.url.as_str();
+    let socket = url.strip_prefix("unix:").unwrap_or(url);
+    match ais_rpc::call(socket, "sendTask", params) {
+        Ok(result) => serde_json::json!({ "dispatched": true, "result": result }),
+        Err(e) => serde_json::json!({ "dispatched": false, "error": e }),
     }
 }
 
@@ -205,5 +276,66 @@ mod tests {
         dispatch(&mut d, "denyInbound", &serde_json::json!({"approvalId": approval_id}), "").unwrap();
         let err = dispatch(&mut d, "approveInbound", &serde_json::json!({"approvalId": approval_id}), "").unwrap_err();
         assert!(err.message.contains("驳回"), "实际: {}", err.message);
+    }
+
+    /// 端到端聚群链路：本机 A 批准出站 → 任务送达 peer B 的 socket →
+    /// B 侧生成入站待审批项（B 信任 A）。验证「未批不通信」双闸全链路。
+    #[test]
+    fn outbound_approved_reaches_peer_as_pending_inbound() {
+        // B 起服务（socket 文件）。
+        let b_sock = std::env::temp_dir().join(format!("ais-a2ad-e2e-b-{}.sock", std::process::id()));
+        let b_sock_s = b_sock.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&b_sock_s);
+
+        // B 的身份卡 + 信任表：B 信任 A（card 名 "ai.agentos.a"）。
+        let b_card = card("ai.agentos.b");
+        let b_serve = b_sock_s.clone();
+        let b_handle = std::thread::spawn(move || {
+            let mut b = A2aDaemon::new(b_card);
+            b.register_peer(card("ai.agentos.a"), true);
+            let _ = serve_rpc(b, &b_serve, String::new());
+        });
+        for _ in 0..100 {
+            if std::path::Path::new(&b_sock_s).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // A：注册 B 为已信任 peer（url = B 的 socket）。
+        let mut a = A2aDaemon::new(card("ai.agentos.a"));
+        let mut b_peer_card = card("ai.agentos.b");
+        b_peer_card.url = format!("unix:{b_sock_s}");
+        a.register_peer(b_peer_card, true);
+
+        // A 发起出站（默认拒绝 → Pending）。
+        let r = dispatch(
+            &mut a,
+            "sendTaskTo",
+            &serde_json::json!({"toAgent": "ai.agentos.b", "params": {"intent": "部署 nginx 到 b"}}),
+            "",
+        )
+        .unwrap();
+        assert_eq!(r["status"], "pending");
+        let outbound_id = r["outboundId"].as_str().unwrap().to_string();
+
+        // A 批准 → 自动调用 B 的 socket。
+        let approved = dispatch(
+            &mut a,
+            "approveOutbound",
+            &serde_json::json!({"approvalId": outbound_id}),
+            "",
+        )
+        .unwrap();
+        assert_eq!(approved["status"], "approved");
+        assert_eq!(approved["dispatch"]["dispatched"], true, "出站应成功送达: {approved}");
+
+        // B 侧：生成入站待审批项（B 信任 A，写操作 → Pending）。
+        let b_pending = ais_rpc::call(&b_sock_s, "getPending", serde_json::json!({})).expect("查询 B 待审批");
+        assert_eq!(b_pending["items"].as_array().unwrap().len(), 1);
+        assert_eq!(b_pending["items"][0]["fromAgent"], "ai.agentos.a");
+
+        let _ = b_handle;
+        let _ = std::fs::remove_file(&b_sock_s);
     }
 }
