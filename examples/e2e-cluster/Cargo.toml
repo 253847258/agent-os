@@ -1,0 +1,19 @@
+[package]
+name = "e2e-cluster"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "跨服务集成演示：agentd + a2ad + sshguard + infrad 的服务器自动化全链路（纯 socket，无需 llama）"
+
+[[bin]]
+name = "e2e-cluster"
+path = "src/main.rs"
+
+[dependencies]
+ais-core = { path = "../../core" }
+ais-rpc = { path = "../../rpc" }
+ais-agentd = { path = "../../services/ais-agentd" }
+ais-a2ad = { path = "../../services/ais-a2ad" }
+ais-sshguard = { path = "../../services/ais-sshguard" }
+ais-infrad = { path = "../../services/ais-infrad" }
+serde_json = "1"

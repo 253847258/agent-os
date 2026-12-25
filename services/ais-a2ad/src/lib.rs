@@ -36,6 +36,7 @@ pub struct Capability {
 /// skills/authentication）。`public_key_fingerprint` 为 Ed25519 公钥指纹（十六进制），
 /// 群内消息验签与此绑定；本阶段先承载字段与序列化，验签在 P2 落地。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentCard {
     pub name: String,
     pub description: String,

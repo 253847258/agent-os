@@ -315,6 +315,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "e2e-cluster"
+version = "0.1.0"
+dependencies = [
+ "ais-a2ad",
+ "ais-agentd",
+ "ais-core",
+ "ais-infrad",
+ "ais-rpc",
+ "ais-sshguard",
+ "serde_json",
+]
+
+[[package]]
 name = "e2e-demo"
 version = "0.1.0"
 dependencies = [
