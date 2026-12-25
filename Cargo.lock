@@ -71,6 +71,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ais-infrad"
+version = "0.1.0"
+dependencies = [
+ "ais-core",
+ "ais-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ais-otad"
 version = "0.1.0"
 dependencies = [

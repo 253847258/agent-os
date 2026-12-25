@@ -1,0 +1,39 @@
+# ais-infrad 服务契约草案（语义模型；实现走本地 socket JSON-RPC）
+# 基础设施智能体守护（M8-S2 服务器部署自动化 L1/L2 层）。
+apiVersion: ais/contracts/v1
+kind: InfradAPI
+version: 0.1.0
+description: IaC 计划校验 + 审批登记（登记不判定；判定权在宿主审批链）
+
+plan:
+  planId: string
+  targetHost: string       # self = 本机；否则集群内 host 名
+  provider: string         # local / cloud 占位
+  version: uint            # >= 1
+  resources:
+    - name: string
+      kind: machine|disk|network|package|service
+      action: create|update|destroy
+      risk: L0|L1|L2|L3
+      reversible: bool      # destroy 不可回滚资源 = false
+      idempotent: bool      # 重复应用无副作用（terraform 语义）
+
+validation:
+  # validate_plan 纯函数，任一不满足即拒绝登记：
+  - 空计划拒绝
+  - version < 1 拒绝
+  - 资源名为空拒绝
+  - destroy + reversible=false 拒绝（IrreversibleDestroy）
+  - idempotent=false 拒绝（NonIdempotent）
+  - peak_risk = max(resources.risk)（审批分级用）
+
+rpc:
+  - proposePlan(plan) -> { status: proposed }      # 校验失败返回错误
+  - getPlanStatus(planId) -> { status }
+  - setPlanStatus(planId, status) -> { status }    # 宿主审批链回填
+  - getPendingPlans() -> { items: [plan] }
+
+security:
+  default: deny    # 校验不过即拒绝；校验过进入 Proposed 待审批
+  idempotency: (planId, version) 幂等，重放安全
+  audit: 计划生命周期（propose/approved/applied/rejected）进审计流

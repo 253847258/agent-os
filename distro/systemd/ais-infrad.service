@@ -1,0 +1,28 @@
+# ais-infrad.service — 基础设施智能体守护（原升 Agent OS）
+# 发行版落盘 /etc/systemd/system/；专用低权限用户 ais。
+# IaC 计划校验 + 审批登记；判定权在宿主审批链（policyd/consoled）。
+
+[Unit]
+Description=Agent OS Infrastructure Daemon (ais-infrad)
+Documentation=file:/usr/share/doc/agent-os/README.md
+After=ais-agentd.service network.target
+
+[Service]
+Type=simple
+User=ais
+Group=ais
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/ais
+PrivateTmp=true
+NoNewPrivileges=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+Environment=AIS_INFRAD_SOCK=/run/ais/infrad.sock
+ExecStart=/usr/lib/agent-os/ais-infrad
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target
