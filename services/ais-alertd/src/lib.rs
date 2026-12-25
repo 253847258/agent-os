@@ -72,6 +72,10 @@ pub struct HealAction {
     pub description: String,
     /// 动作风险（对齐 ais-core Risk）。
     pub risk: ais_core::Risk,
+    /// 修复命令清单（可选；非空时每条命令须另经 sshguard 命令级审批）。
+    pub commands: Vec<String>,
+    /// sshguard 侧的命令审批 id（与 commands 一一对应；预检时生成）。
+    pub command_approvals: Vec<String>,
     pub decision: Decision,
 }
 
@@ -117,6 +121,10 @@ pub struct AlertDaemon {
     circuit_threshold: u32,
     /// 熔断冷却时长（毫秒）。
     circuit_cooldown_ms: u64,
+    /// sshguard socket（自愈命令预检联动；None = 不联动）。
+    sshguard_sock: Option<String>,
+    /// 命令预检会话序号（alert-{alert_id} 会话内递增）。
+    command_seq: u64,
     seq: u64,
 }
 
@@ -138,8 +146,16 @@ impl AlertDaemon {
             dedup_window_ms: 5 * 60_000, // 5 分钟合并窗口
             circuit_threshold: 3,
             circuit_cooldown_ms: 60_000, // 1 分钟冷却
+            sshguard_sock: None,
+            command_seq: 0,
             seq: 0,
         }
+    }
+
+    /// 联动 sshguard：自愈修复命令在批准前先经命令级审批预检。
+    pub fn with_sshguard(mut self, sock: String) -> Self {
+        self.sshguard_sock = Some(sock);
+        self
     }
 
     /// 测试/策略定制：调整去重窗口与熔断参数。
@@ -218,6 +234,8 @@ impl AlertDaemon {
                         alert_id: alert_id.to_string(),
                         description: description.to_string(),
                         risk,
+                        commands: vec![],
+                        command_approvals: vec![],
                         decision: decision.clone(),
                     },
                 );
@@ -232,10 +250,52 @@ impl AlertDaemon {
                 alert_id: alert_id.to_string(),
                 description: description.to_string(),
                 risk,
+                commands: vec![],
+                command_approvals: vec![],
                 decision: decision.clone(),
             },
         );
         decision
+    }
+
+    /// 提议自愈动作并**预检修复命令**（S3 深度联动）：
+    /// 每条修复命令发 sshguard `checkCommand` 生成命令级审批项——自愈动作批准
+    /// 与命令放行是**两个独立审批**（双保险：动作批准 ≠ 命令放行）。
+    ///
+    /// 返回 (动作判定, 命令审批 id 列表)。未配置 sshguard 时命令预检跳过。
+    pub fn propose_heal_with_commands(
+        &mut self,
+        approval_id: &str,
+        alert_id: &str,
+        description: &str,
+        risk: ais_core::Risk,
+        commands: Vec<String>,
+        now_ms: u64,
+    ) -> (Decision, Vec<String>) {
+        let decision = self.propose_heal(approval_id, alert_id, description, risk, now_ms);
+        let mut command_approvals = Vec::new();
+        if let (Some(sock), true) = (&self.sshguard_sock, !commands.is_empty()) {
+            let session = format!("alert-{alert_id}");
+            for cmd in &commands {
+                self.command_seq += 1;
+                let r = ais_rpc::call(
+                    sock,
+                    "checkCommand",
+                    serde_json::json!({ "sessionId": session, "seq": self.command_seq, "command": cmd }),
+                );
+                if let Ok(resp) = r {
+                    if let Some(id) = resp.get("approvalId").and_then(|v| v.as_str()) {
+                        command_approvals.push(id.to_string());
+                    }
+                }
+            }
+        }
+        // 回填命令清单与审批 id。
+        if let Some(action) = self.actions.get_mut(approval_id) {
+            action.commands = commands;
+            action.command_approvals = command_approvals.clone();
+        }
+        (decision, command_approvals)
     }
 
     /// 批准自愈动作 → Approved（熔断中批准也拒绝：Open 期间不可执行）。
@@ -437,5 +497,69 @@ mod tests {
         assert_eq!(list[0].severity, Severity::Critical);
         assert_eq!(list[1].severity, Severity::Warning);
         assert_eq!(list[2].severity, Severity::Info);
+    }
+
+    #[test]
+    fn heal_commands_are_prechecked_via_sshguard() {
+        // 起真实 sshguard socket。
+        let dir = std::env::temp_dir().join(format!("ais-alertd-ssh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sshguard.sock");
+        let sock_s = sock.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&sock_s);
+        let serve_sock = sock_s.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = ais_sshguard::rpc::serve_rpc(ais_sshguard::CommandGuard::new(), &serve_sock);
+        });
+        for _ in 0..200 {
+            if std::os::unix::net::UnixStream::connect(&sock_s).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let mut d = AlertDaemon::new().with_sshguard(sock_s.clone());
+        let alert = d.report("prom", "service_down", Severity::Critical, "x", 0);
+        let (decision, command_approvals) = d.propose_heal_with_commands(
+            "h1",
+            &alert.alert_id,
+            "重启服务",
+            ais_core::Risk::L1,
+            vec!["systemctl restart nginx".to_string()],
+            100,
+        );
+        assert!(matches!(decision, Decision::Pending { .. }));
+        assert_eq!(command_approvals.len(), 1, "1 条命令 → 1 个命令审批项");
+
+        // sshguard 侧：命令待审批（双层独立）。
+        let pending = ais_rpc::call(&sock_s, "getPending", serde_json::json!({})).unwrap();
+        assert_eq!(pending["items"].as_array().unwrap().len(), 1);
+        assert_eq!(pending["items"][0]["command"], "systemctl restart nginx");
+
+        // 批准自愈动作 ≠ 命令放行：sshguard 侧命令仍 pending。
+        assert_eq!(d.approve("h1", 200), Decision::Approved);
+        let pending = ais_rpc::call(&sock_s, "getPending", serde_json::json!({})).unwrap();
+        assert_eq!(pending["items"].as_array().unwrap().len(), 1, "命令审批独立于动作审批");
+
+        let _ = handle;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heal_without_sshguard_skips_precheck() {
+        let mut d = AlertDaemon::new(); // 未配置 sshguard。
+        let alert = d.report("s", "m", Severity::Warning, "x", 0);
+        let (decision, approvals) = d.propose_heal_with_commands(
+            "h1",
+            &alert.alert_id,
+            "修复",
+            ais_core::Risk::L1,
+            vec!["cmd".to_string()],
+            100,
+        );
+        assert!(matches!(decision, Decision::Pending { .. }));
+        assert!(approvals.is_empty(), "未配置 sshguard 跳过预检");
+        // 命令清单仍记录在动作上。
+        assert_eq!(d.get_action("h1").unwrap().commands, vec!["cmd".to_string()]);
     }
 }

@@ -49,6 +49,7 @@ version = "0.1.0"
 dependencies = [
  "ais-core",
  "ais-rpc",
+ "ais-sshguard",
  "serde",
  "serde_json",
 ]

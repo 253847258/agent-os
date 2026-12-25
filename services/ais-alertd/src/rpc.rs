@@ -69,8 +69,24 @@ fn dispatch(
                 "L3" => ais_core::Risk::L3,
                 other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险：{other}") }),
             };
-            match d.propose_heal(approval_id, alert_id, description, risk, now_ms()) {
-                Decision::Pending { approval_id } => Ok(serde_json::json!({ "decision": "pending", "approvalId": approval_id })),
+            // 可选修复命令清单（S3 深度联动：每条命令另经 sshguard 命令审批）。
+            let commands: Vec<String> = params
+                .get("commands")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|c| c.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+            let (decision, command_approvals) = d.propose_heal_with_commands(
+                approval_id,
+                alert_id,
+                description,
+                risk,
+                commands,
+                now_ms(),
+            );
+            match decision {
+                Decision::Pending { approval_id } => Ok(serde_json::json!({
+                    "decision": "pending", "approvalId": approval_id, "commandApprovals": command_approvals,
+                })),
                 Decision::Approved => Ok(serde_json::json!({ "decision": "approved" })),
                 Decision::Denied => Ok(serde_json::json!({ "decision": "denied", "reason": "circuit-open-or-denied" })),
             }
