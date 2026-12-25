@@ -16,6 +16,13 @@ pub struct AgentIdentity {
     signing_key: SigningKey,
 }
 
+impl std::fmt::Debug for AgentIdentity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // SigningKey 无 Debug；只打印指纹（不含私钥）。
+        f.debug_struct("AgentIdentity").field("fingerprint", &self.fingerprint()).finish()
+    }
+}
+
 impl AgentIdentity {
     /// 从系统熵源生成新身份（首次启动时生成并持久化；本阶段仅内存）。
     pub fn generate() -> Self {
@@ -64,6 +71,39 @@ impl AgentIdentity {
     /// 导出种子（32 字节）供持久化（P2 落盘到 /var/lib/ais/a2ad-identity）。
     pub fn seed(&self) -> [u8; 32] {
         self.signing_key.to_bytes()
+    }
+
+    /// 从持久化文件加载身份；不存在则生成并写入（重启指纹稳定）。
+    ///
+    /// 文件格式：64 个小写 hex 字符（32 字节种子）+ 可选换行，权限 0600。
+    /// 任何读取/解析失败（损坏、权限）返回 `Ok(None)` 让调用方决定降级策略
+    /// （内存身份可跑，但重启指纹会变——降级时调用方应显式告警）。
+    pub fn load_or_create(path: &std::path::Path) -> Result<Self, String> {
+        use std::io::Write;
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let seed = hex_decode(text.trim())
+                    .filter(|b| b.len() == 32)
+                    .map(|b| b.try_into().expect("长度已校验"))
+                    .ok_or_else(|| format!("身份文件损坏（非 32 字节 hex 种子）：{}", path.display()))?;
+                Ok(AgentIdentity::from_seed(seed))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let id = AgentIdentity::generate();
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|e| format!("写身份文件失败 {}: {e}", path.display()))?;
+                use std::os::unix::fs::PermissionsExt;
+                let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                f.write_all(hex_encode(&id.seed()).as_bytes())
+                    .map_err(|e| format!("写身份文件失败 {}: {e}", path.display()))?;
+                let _ = f.flush();
+                Ok(id)
+            }
+            Err(e) => Err(format!("读身份文件失败 {}: {e}", path.display())),
+        }
     }
 }
 
@@ -141,5 +181,40 @@ mod tests {
         let a = AgentIdentity::generate();
         let b = AgentIdentity::generate();
         assert_ne!(a.fingerprint(), b.fingerprint());
+    }
+
+    #[test]
+    fn load_or_create_persists_fingerprint_across_restart() {
+        let dir = std::env::temp_dir().join(format!("ais-a2ad-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity");
+
+        // 首次：生成并写文件。
+        let a = AgentIdentity::load_or_create(&path).unwrap();
+        let fp = a.fingerprint();
+        // 文件存在且是 64 hex。
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(content.trim().len(), 64);
+
+        // 重启：从文件加载 → 指纹一致。
+        let b = AgentIdentity::load_or_create(&path).unwrap();
+        assert_eq!(b.fingerprint(), fp);
+
+        // 新身份签名可用旧指纹验签（密钥真的持久了）。
+        let sig = b.sign(b"payload");
+        assert!(AgentIdentity::verify(&fp, b"payload", &sig));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_or_create_rejects_corrupt_file() {
+        let dir = std::env::temp_dir().join(format!("ais-a2ad-idcorrupt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("identity");
+        std::fs::write(&path, "not-a-hex-seed").unwrap();
+        let err = AgentIdentity::load_or_create(&path).unwrap_err();
+        assert!(err.contains("损坏"), "实际: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

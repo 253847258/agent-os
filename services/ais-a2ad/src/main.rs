@@ -22,10 +22,27 @@ fn main() {
     let sock = std::env::var("AIS_A2AD_SOCK").unwrap_or_else(|_| "/run/ais/a2ad.sock".to_string());
     let agentd_sock =
         std::env::var("AIS_AGENTD_SOCK").unwrap_or_else(|_| "/run/ais/agentd.sock".to_string());
+    let identity_path = std::env::var("AIS_A2AD_IDENTITY")
+        .unwrap_or_else(|_| "/var/lib/ais/a2ad-identity".to_string());
+
+    // 本机身份：优先从持久化文件加载（重启指纹稳定）；失败降级内存身份并显式告警。
+    let identity = match ais_a2ad::AgentIdentity::load_or_create(std::path::Path::new(&identity_path)) {
+        Ok(id) => {
+            eprintln!("[ais-a2ad] 身份指纹 {}", id.fingerprint());
+            id
+        }
+        Err(e) => {
+            let id = ais_a2ad::AgentIdentity::generate();
+            eprintln!(
+                "[ais-a2ad] 警告：身份持久化失败（{e}），本次使用内存身份（重启后指纹变化），"
+            );
+            id
+        }
+    };
 
     // 本机身份卡：url 填本服务 socket（HTTP 阶段替换为 A2A URL）。
     let card = ais_a2ad::AgentCard::defaults(&hostname, &format!("unix:{sock}"));
-    let daemon = A2aDaemon::new(card);
+    let daemon = A2aDaemon::with_identity(card, identity);
 
     if sock.is_empty() {
         eprintln!("[ais-a2ad] 常驻运行中（未设置 AIS_A2AD_SOCK，无 RPC）");

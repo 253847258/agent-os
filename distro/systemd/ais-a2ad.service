@@ -21,6 +21,7 @@ CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX
 Environment=AIS_A2AD_SOCK=/run/ais/a2ad.sock
 Environment=AIS_AGENTD_SOCK=/run/ais/agentd.sock
+Environment=AIS_A2AD_IDENTITY=/var/lib/ais/a2ad-identity
 ExecStart=/usr/lib/agent-os/ais-a2ad
 Restart=on-failure
 RestartSec=2
