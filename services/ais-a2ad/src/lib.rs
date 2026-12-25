@@ -11,12 +11,14 @@
 //! 本阶段为**纯 Rust 核心**（本机可完整编译测试）：AgentCard + InboundGate（审批守卫）
 //! + 群成员信任表 + RPC 骨架。HTTP/SSE 传输与 mDNS 群目录留待 x86 真机阶段。
 
+pub mod directory;
 pub mod identity;
 pub mod rpc;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+pub use directory::{DirectoryEntry, DiscoverySource, PeerDirectory};
 pub use identity::AgentIdentity;
 
 /// 能力条目（对齐 A2A AgentCard.capabilities 的简化形态）。
