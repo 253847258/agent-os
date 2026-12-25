@@ -16,7 +16,7 @@ path = "src/main.rs"
 # 默认关闭 gtk4：本机（arm Mac，无 gtk4）`cargo test --workspace` 不解析/编译 gtk4 依赖。
 # x86 Linux/GNOME 环境用 `cargo build -p ais-console --features gtk4` 开启 GUI。
 default = []
-gtk4 = ["dep:gtk4", "dep:libadwaita"]
+gtk4 = ["dep:gtk4", "dep:libadwaita", "dep:glib"]
 
 [dependencies]
 # 纯逻辑 + 服务间通信（无 gtk4，所有平台可编译）。
@@ -26,5 +26,7 @@ serde_json = "1"
 
 # GTK4 桌面（feature 门控，本机不编译）。
 # gtk4 0.9 需系统 libgtk-4 >= 4.12；旧底座可降 feature 为 v4_10。
+# glib 显式依赖：main.rs 直接引用 glib::ExitCode（E0433 根因）。
 gtk4 = { version = "0.9", optional = true, default-features = false, features = ["v4_12"] }
 libadwaita = { version = "0.7", optional = true }
+glib = { version = "0.20", optional = true }

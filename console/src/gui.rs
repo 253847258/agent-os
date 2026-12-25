@@ -9,6 +9,9 @@
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
+// libadwaita 扩展方法（ApplicationWindow::set_content、TabPage::set_title 等）都是
+// prelude 里的 trait 方法，必须显式 import（E0599 根因）。
+use libadwaita::prelude::*;
 
 /// 应用 id（反写域名，与 .desktop / D-Bus 激活一致）。
 const APP_ID: &str = "ai.agentos.console";
@@ -76,24 +79,29 @@ fn build_main_window(app: &libadwaita::Application) {
     // 页签 3：审批。
     let approvals = placeholder_page("审批", "审批卡（approvals）——grantApproval");
 
-    for page in [chat, timeline, approvals] {
-        tabs.append(&page);
+    // `TabView::append(&child)` 接收**子 Widget**并返回 `TabPage`（子→页签是反向的，
+    // TabPage 不可直接 `new`；E0277/E0599 根因）。返回的 TabPage 用于设置标题。
+    for (title, child) in [("对话", chat), ("时间线", timeline), ("审批", approvals)] {
+        let page = tabs.append(&child);
+        page.set_title(title);
     }
 
     // 垂直布局：TabBar（顶栏下方）+ 页签正文 + 提示 Overlay。
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     content.append(&tab_bar);
     content.append(&tabs);
-    let toast_overlay = libadwaita::ToastOverlay::builder()
-        .child(&content)
-        .build();
+    // libadwaita 0.7 的 ToastOverlay 没有 `builder`，用 `new()` + `set_child`（E0599 根因）。
+    let toast_overlay = libadwaita::ToastOverlay::new();
+    toast_overlay.set_child(Some(&content));
     window.set_content(Some(&toast_overlay));
 
     window.present();
 }
 
-/// 一个占位页签：标题 + 说明文字。真实实现替换为对应视图（见方案 §4）。
-fn placeholder_page(title: &str, hint: &str) -> libadwaita::TabPage {
+/// 一个占位页签的内容：说明文字。真实实现替换为对应视图（见方案 §4）。
+/// 返回承载内容的 `gtk4::Widget`，由调用方 `TabView::append` 包成 `TabPage` 并设置标题。
+/// （`title` 参数保留签名以说明意图；页签标题实际由 `page.set_title` 承担。）
+fn placeholder_page(_title: &str, hint: &str) -> gtk4::Widget {
     let label = gtk4::Label::new(Some(hint));
     label.set_wrap(true);
     label.set_margin_top(24);
@@ -102,12 +110,5 @@ fn placeholder_page(title: &str, hint: &str) -> libadwaita::TabPage {
     let boxed = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     boxed.append(&label);
 
-    // TabPage 需要 title 元数据；TabView 内部容器承载 boxed。
-    let child = boxed;
-    let page = libadwaita::TabPage::new(
-        &child,
-        Some(title),
-        Some(title),
-    );
-    page
+    boxed.upcast()
 }

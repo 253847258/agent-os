@@ -37,6 +37,7 @@ name = "ais-console"
 version = "0.1.0"
 dependencies = [
  "ais-rpc",
+ "glib",
  "gtk4",
  "libadwaita",
  "serde",

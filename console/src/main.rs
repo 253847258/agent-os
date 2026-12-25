@@ -19,6 +19,10 @@ mod gui;
 
 #[cfg(feature = "gtk4")]
 fn main() -> glib::ExitCode {
+    // `ApplicationExtManual::run(arguments)` 提供 run()（返回 gio::Application 的退出码）：
+    // gtk4 0.9 里 run 不是内置方法，需 import 该 trait（E0599 根因）。
+    use gtk4::gio::prelude::ApplicationExtManual;
+
     // AdwApplication：应用 id 反写域名；单实例（默认），配合 --activate 实现全局唤起聚焦。
     let app = gui::create_app();
     app.run()
