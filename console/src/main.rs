@@ -14,6 +14,13 @@
 mod backend;
 
 // gtk4 开启时编译真正的 GUI 入口。
+// `state`（数据模型→行渲染）与 `ui`（三视图）作为 crate 级模块声明于此，
+// 使 `state.rs` / `ui/*.rs` 与 main.rs 同处 console/src/ 下（Rust 模块路径规则：
+// 若声明在 gui.rs 内部，则会去 gui/ 子目录找文件）。
+#[cfg(feature = "gtk4")]
+mod state;
+#[cfg(feature = "gtk4")]
+mod ui;
 #[cfg(feature = "gtk4")]
 mod gui;
 

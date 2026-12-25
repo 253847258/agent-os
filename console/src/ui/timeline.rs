@@ -6,7 +6,8 @@
 //! 仅在 `--features gtk4` 下编译。
 
 use ais_console::ConsoleState;
-// `state` 是 `gui` 的子模块；本文件在 `gui::ui::timeline`，经 `super::super::state` 访问。
+// `state` 是 crate 级模块（main.rs 声明）；本文件在 `ui::timeline`，
+// `super::super::state` 即 `crate::state`。
 use super::super::state;
 
 /// 构建时间线视图：可滚动的审计事件列表。

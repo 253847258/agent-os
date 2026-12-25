@@ -7,8 +7,8 @@
 //!
 //! 本机无 gtk4，未编译；正确性由 x86 CI（gtk4-build job）验证。
 
-mod state;
-mod ui;
+// `ui` 是 crate 级模块（在 main.rs 声明），此处引用（`state` 由 ui 内部使用）。
+use crate::ui;
 
 use gtk4::prelude::*;
 use gtk4::{gio, glib};

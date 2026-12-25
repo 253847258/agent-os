@@ -7,8 +7,8 @@
 //! 仅在 `--features gtk4` 下编译。
 
 use ais_console::ConsoleState;
-// `state` 是 `gui` 的子模块（gui.rs 里 `mod state`）；本文件在 `gui::ui::chat`，
-// 故 `super::super::state` 指向 `gui::state`。
+// `state` 是 crate 级模块（main.rs 声明）；本文件在 `ui::chat`，
+// `super::super::state` 即 `crate::state`。
 use super::super::state;
 
 /// 构建对话视图：纵向「滚动聊天流」+ 底部「输入框 + 提交按钮」。

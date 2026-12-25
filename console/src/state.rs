@@ -14,9 +14,13 @@
 //! `gtk4::Box` + 若干 `Label`）。三视图用 `ListBox::append` 挂载这些行。
 //! 待 x86 真机可运行时，再按方案升级为 `ListStore + ColumnView` 的响应式绑定。
 
+// `approval_row` / `notification_row` 供后续「审批细分 / 通知列表」复用，当前三视图
+// 仅消费 `timeline_row`；加 allow(dead_code) 避免警告（与 backend.rs 同策略）。
+#![allow(dead_code)]
+
 // lib crate（ais_console）提供纯数据模型（TimelineEvent / ApprovalCard / Notification …）。
-// 这些模块挂在 bin（main.rs）的 `gui` 子模块下，故须用 crate 名 `ais_console::`
-// 引用 lib 类型，而非 bin crate root 的 `crate::`。
+// state/ui 是 bin（main.rs）的 crate 级模块；用 crate 名 `ais_console::` 引用 lib 类型，
+// 而非 `crate::`（`crate::` 指向 bin crate root，其中并无这些数据模型）。
 use ais_console::{ApprovalCard, Notification, NotificationLevel, TimelineEvent};
 
 /// 把一条时间线事件渲染为一行（`ListBoxRow`）。
