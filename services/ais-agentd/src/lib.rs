@@ -34,8 +34,6 @@ pub struct AgentDaemon {
     /// 审批 TTL 默认时长（毫秒）；供 SQLite 背板 `set_approved` 落盘 expires_at_ms。
     /// 内存背板无 TTL 语义（保持 M1 布尔行为）。
     ttl_default_ms: u64,
-    /// BOT 注册表（M9-P1 复刻 Pi 的 BOT/子智能体；内存版，持久化列 P1.5）。
-    bots: BotRegistry,
     /// BOT 消息序号（幂等键生成）。
     bot_msg_seq: u64,
 }
@@ -87,7 +85,7 @@ impl AgentDaemon {
     }
 
     fn with_store(store: Box<dyn TaskStore>, ttl_default_ms: u64) -> Self {
-        AgentDaemon { store, ttl_default_ms, bots: BotRegistry::new(), bot_msg_seq: 0 }
+        AgentDaemon { store, ttl_default_ms, bot_msg_seq: 0 }
     }
 
     /// 提交任务：同一 idempotency_key 返回已有 task_id（幂等，不重复建任务）。
@@ -242,7 +240,7 @@ impl AgentDaemon {
     /// 新建 BOT：注册 + 创建常驻 anchor 任务（BOT 的持久对话锚点）。
     /// 幂等：同名返回既有 BOT（不重复建 anchor）。
     pub fn create_bot(&mut self, spec: BotSpec) -> Result<String, BotError> {
-        if let Some(existing) = self.bots.get_by_name(&spec.name) {
+        if let Some(existing) = self.store.get_bot_by_name(&spec.name) {
             return Ok(existing.bot_id.clone());
         }
         // 先建 anchor 任务（幂等键 = bot-anchor-{name}），注册时携带其 id。
@@ -255,35 +253,38 @@ impl AgentDaemon {
             budget: Budget::default(),
         };
         let anchor_id = self.submit_inner(&anchor_spec, None);
-        let (bot_id, _) = self.bots.register(spec, anchor_id, now_ms());
+        let (bot_id, _) = self.store.register_bot(&spec, &anchor_id, now_ms())
+            .map_err(|e| BotError::NotFound(format!("BOT 注册失败：{e}")))?;
         Ok(bot_id)
     }
 
     /// 全部 BOT（按创建序）。
-    pub fn list_bots(&self) -> Vec<&Bot> {
-        self.bots.list()
+    pub fn list_bots(&self) -> Vec<Bot> {
+        self.store.list_bots()
     }
 
     /// 按 id 查 BOT。
-    pub fn get_bot(&self, bot_id: &str) -> Option<&Bot> {
-        self.bots.get(bot_id)
+    pub fn get_bot(&self, bot_id: &str) -> Option<Bot> {
+        self.store.get_bot(bot_id)
     }
 
     /// 停止 BOT（停止后拒绝消息与子智能体）。
     pub fn stop_bot(&mut self, bot_id: &str) -> Result<(), BotError> {
-        if self.bots.get(bot_id).is_none() {
+        if self.store.get_bot(bot_id).is_none() {
             return Err(BotError::NotFound(bot_id.to_string()));
         }
-        self.bots.set_status(bot_id, BotStatus::Stopped);
+        self.store.set_bot_status(bot_id, BotStatus::Stopped)
+            .map_err(|e| BotError::NotFound(format!("状态写入失败：{e}")))?;
         Ok(())
     }
 
     /// 启动（恢复 Idle）。
     pub fn start_bot(&mut self, bot_id: &str) -> Result<(), BotError> {
-        if self.bots.get(bot_id).is_none() {
+        if self.store.get_bot(bot_id).is_none() {
             return Err(BotError::NotFound(bot_id.to_string()));
         }
-        self.bots.set_status(bot_id, BotStatus::Idle);
+        self.store.set_bot_status(bot_id, BotStatus::Idle)
+            .map_err(|e| BotError::NotFound(format!("状态写入失败：{e}")))?;
         Ok(())
     }
 
@@ -295,11 +296,13 @@ impl AgentDaemon {
         input: &str,
         risk: Risk,
     ) -> Result<String, BotError> {
-        let bot = self.bots.get(bot_id).cloned().ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        let bot = self.store.get_bot(bot_id).ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
         if bot.status == BotStatus::Stopped {
             return Err(BotError::Stopped(bot.name));
         }
-        self.bots.check_budget(bot_id, risk)?;
+        if risk_level_of(risk) > risk_level_of(bot.risk_budget) {
+            return Err(BotError::RiskOverBudget { bot: bot.name, risk, budget: bot.risk_budget });
+        }
         self.bot_msg_seq += 1;
         let spec = TaskSpec {
             id: format!("{bot_id}-msg-{}", self.bot_msg_seq),
@@ -311,7 +314,7 @@ impl AgentDaemon {
         };
         let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::Any, false)
             .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
-        self.bots.set_status(bot_id, BotStatus::Busy);
+        let _ = self.store.set_bot_status(bot_id, BotStatus::Busy);
         Ok(child)
     }
 
@@ -324,11 +327,13 @@ impl AgentDaemon {
         risk: Risk,
         background: bool,
     ) -> Result<String, BotError> {
-        let bot = self.bots.get(bot_id).cloned().ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        let bot = self.store.get_bot(bot_id).ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
         if bot.status == BotStatus::Stopped {
             return Err(BotError::Stopped(bot.name));
         }
-        self.bots.check_budget(bot_id, risk)?;
+        if risk_level_of(risk) > risk_level_of(bot.risk_budget) {
+            return Err(BotError::RiskOverBudget { bot: bot.name, risk, budget: bot.risk_budget });
+        }
         let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::AllSettled, background)
             .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
         Ok(child)
@@ -345,6 +350,16 @@ impl Default for AgentDaemon {
 fn is_terminal(s: TaskStatus) -> bool {
     use ais_core::TERMINAL;
     TERMINAL.contains(&s) || matches!(s, TaskStatus::Expired)
+}
+
+/// 风险数值（BOT 权限域比较用）。
+fn risk_level_of(r: Risk) -> u32 {
+    match r {
+        Risk::L0 => 0,
+        Risk::L1 => 1,
+        Risk::L2 => 2,
+        Risk::L3 => 3,
+    }
 }
 
 pub use store::{ChildLink, ParentBlock, TaskGraphNode, WaitPolicy};

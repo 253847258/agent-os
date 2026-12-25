@@ -12,6 +12,8 @@ use ais_core::{Risk, TaskStatus};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+use crate::bot::{Bot, BotRegistry, BotSpec, BotStatus};
+
 /// 子任务等待策略（借鉴 Pi Durable 的 `waiting` 语义：allSettled / failFast / any）。
 ///
 /// 记录在父→子 owner 边上，由 [`AgentDaemon::parent_blocked`] 判定「父任务是否
@@ -126,6 +128,26 @@ pub trait TaskStore: Send + Sync {
 
     /// 全任务图快照：所有任务节点（含状态与 owner），供任务面板/编排器渲染。
     fn task_graph(&self) -> Result<Vec<TaskGraphNode>, StoreError>;
+
+    /// 注册 BOT（M9-P1.5 持久化）。幂等：同 name 返回既有 bot_id。
+    fn register_bot(
+        &mut self,
+        spec: &BotSpec,
+        anchor_task_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Bot), StoreError>;
+
+    /// 全部 BOT（按创建序）。
+    fn list_bots(&self) -> Vec<Bot>;
+
+    /// 按 bot_id 查 BOT。
+    fn get_bot(&self, bot_id: &str) -> Option<Bot>;
+
+    /// 按 name 查 BOT（幂等键）。
+    fn get_bot_by_name(&self, name: &str) -> Option<Bot>;
+
+    /// 置 BOT 状态。
+    fn set_bot_status(&mut self, bot_id: &str, status: BotStatus) -> Result<(), StoreError>;
 }
 
 /// `update_status` 的结果（乐观并发 + 审批守卫的合并判定）。
@@ -169,6 +191,8 @@ pub struct MemoryStore {
     approvals: HashMap<String, bool>,
     /// M7 任务图：child_id → owner 边（parent/policy/background）。
     links: HashMap<String, ChildLink>,
+    /// M9-P1.5：BOT 注册表（委托给逻辑层 BotRegistry）。
+    bots: BotRegistry,
 }
 
 impl MemoryStore {
@@ -302,6 +326,32 @@ impl TaskStore for MemoryStore {
             .collect();
         Ok(nodes)
     }
+
+    fn register_bot(
+        &mut self,
+        spec: &BotSpec,
+        anchor_task_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Bot), StoreError> {
+        Ok(self.bots.register(spec.clone(), anchor_task_id.to_string(), now_ms))
+    }
+
+    fn list_bots(&self) -> Vec<Bot> {
+        self.bots.list().into_iter().cloned().collect()
+    }
+
+    fn get_bot(&self, bot_id: &str) -> Option<Bot> {
+        self.bots.get(bot_id).cloned()
+    }
+
+    fn get_bot_by_name(&self, name: &str) -> Option<Bot> {
+        self.bots.get_by_name(name).cloned()
+    }
+
+    fn set_bot_status(&mut self, bot_id: &str, status: BotStatus) -> Result<(), StoreError> {
+        self.bots.set_status(bot_id, status);
+        Ok(())
+    }
 }
 
 /// SQLite WAL 背板：对齐 CHECKPOINT-DESIGN §3/§4 建表与事务语义。
@@ -367,7 +417,17 @@ impl SqliteStore {
                     FOREIGN KEY (child_id)  REFERENCES tasks(task_id),
                     FOREIGN KEY (parent_id) REFERENCES tasks(task_id)
                  );
-                 CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);",
+                 CREATE INDEX IF NOT EXISTS idx_links_parent ON task_links(parent_id);
+                 CREATE TABLE IF NOT EXISTS bots (
+                    bot_id          TEXT PRIMARY KEY,
+                    name            TEXT NOT NULL UNIQUE,
+                    model           TEXT,
+                    tools           TEXT NOT NULL,
+                    risk_budget     TEXT NOT NULL,
+                    status          TEXT NOT NULL,
+                    anchor_task_id  TEXT NOT NULL,
+                    created_at_ms   INTEGER NOT NULL
+                 );",
             )
             .map_err(|e| StoreError::Schema(format!("migrate: {e}")))
     }
@@ -634,6 +694,147 @@ impl TaskStore for SqliteStore {
         }
         Ok(nodes)
     }
+
+    fn register_bot(
+        &mut self,
+        spec: &BotSpec,
+        anchor_task_id: &str,
+        now_ms: u64,
+    ) -> Result<(String, Bot), StoreError> {
+        // 幂等：同名返回既有。
+        if let Some(existing) = self.get_bot_by_name(&spec.name) {
+            return Ok((existing.bot_id.clone(), existing));
+        }
+        let bot_id = format!("bot-{}-{}", spec.name, now_ms);
+        let tools_json = serde_json::to_string(&spec.tools).map_err(|e| StoreError::Schema(e.to_string()))?;
+        self.lock()?
+            .execute(
+                "INSERT INTO bots (bot_id, name, model, tools, risk_budget, status, anchor_task_id, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    bot_id,
+                    spec.name,
+                    spec.model,
+                    tools_json,
+                    risk_to_str(spec.risk_budget),
+                    BotStatus::Idle.as_str(),
+                    anchor_task_id,
+                    now_ms as i64,
+                ],
+            )
+            .map_err(|e| StoreError::Io(format!("register_bot: {e}")))?;
+        Ok((bot_id.clone(), Bot {
+            bot_id,
+            name: spec.name.clone(),
+            model: spec.model.clone(),
+            tools: spec.tools.clone(),
+            risk_budget: spec.risk_budget,
+            status: BotStatus::Idle,
+            created_at_ms: now_ms,
+            anchor_task_id: anchor_task_id.to_string(),
+        }))
+    }
+
+    fn list_bots(&self) -> Vec<Bot> {
+        let conn = match self.lock() {
+            Ok(c) => c,
+            Err(_) => return Vec::new(),
+        };
+        let mut stmt = match conn.prepare(
+            "SELECT bot_id, name, model, tools, risk_budget, status, anchor_task_id, created_at_ms
+             FROM bots ORDER BY created_at_ms",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
+            ))
+        });
+        match rows {
+            Ok(iter) => iter.flatten().filter_map(row_to_bot).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn get_bot(&self, bot_id: &str) -> Option<Bot> {
+        let conn = self.lock().ok()?;
+        conn.query_row(
+            "SELECT bot_id, name, model, tools, risk_budget, status, anchor_task_id, created_at_ms
+             FROM bots WHERE bot_id = ?1",
+            [bot_id],
+            |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
+            )),
+        ).optional().ok().flatten().and_then(row_to_bot)
+    }
+
+    fn get_bot_by_name(&self, name: &str) -> Option<Bot> {
+        let conn = self.lock().ok()?;
+        conn.query_row(
+            "SELECT bot_id, name, model, tools, risk_budget, status, anchor_task_id, created_at_ms
+             FROM bots WHERE name = ?1",
+            [name],
+            |r| Ok((
+                r.get::<_, String>(0)?, r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?, r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?, r.get::<_, i64>(7)?,
+            )),
+        ).optional().ok().flatten().and_then(row_to_bot)
+    }
+
+    fn set_bot_status(&mut self, bot_id: &str, status: BotStatus) -> Result<(), StoreError> {
+        self.lock()?
+            .execute("UPDATE bots SET status = ?2 WHERE bot_id = ?1", rusqlite::params![bot_id, status.as_str()])
+            .map_err(|e| StoreError::Io(format!("set_bot_status: {e}")))?;
+        Ok(())
+    }
+}
+
+/// 数据库行 → Bot。
+fn row_to_bot(row: (String, String, Option<String>, String, String, String, String, i64)) -> Option<Bot> {
+    let (bot_id, name, model, tools_json, risk_budget, status, anchor_task_id, created_at_ms) = row;
+    let tools: Vec<String> = serde_json::from_str(&tools_json).ok()?;
+    Some(Bot {
+        bot_id,
+        name,
+        model,
+        tools,
+        risk_budget: risk_from_str(&risk_budget)?,
+        status: status_from_str(&status)?,
+        created_at_ms: created_at_ms.max(0) as u64,
+        anchor_task_id,
+    })
+}
+
+fn risk_to_str(r: Risk) -> &'static str {
+    match r {
+        Risk::L0 => "L0", Risk::L1 => "L1", Risk::L2 => "L2", Risk::L3 => "L3",
+    }
+}
+
+fn risk_from_str(s: &str) -> Option<Risk> {
+    Some(match s {
+        "L0" => Risk::L0, "L1" => Risk::L1, "L2" => Risk::L2, "L3" => Risk::L3,
+        _ => return None,
+    })
+}
+
+fn status_from_str(s: &str) -> Option<BotStatus> {
+    Some(match s {
+        "idle" => BotStatus::Idle,
+        "busy" => BotStatus::Busy,
+        "stopped" => BotStatus::Stopped,
+        _ => return None,
+    })
 }
 
 impl SqliteStore {
@@ -778,5 +979,44 @@ mod tests {
         assert_eq!(s.get_parent("c2").unwrap().background, true);
         let graph = s.task_graph().unwrap();
         assert_eq!(graph.len(), 3);
+    }
+
+    #[test]
+    fn sqlite_bots_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("ais-agentd-bots-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("b.sqlite3");
+        let _ = std::fs::remove_file(&path);
+
+        let spec = BotSpec {
+            name: "ops-bot".into(),
+            model: Some("local-qwen".into()),
+            tools: vec!["file".into(), "shell".into()],
+            risk_budget: Risk::L2,
+        };
+        {
+            let mut s = SqliteStore::open(&path).unwrap();
+            s.load().unwrap();
+            let (bot_id, bot) = s.register_bot(&spec, "anchor-ops-bot", 100).unwrap();
+            assert_eq!(bot.anchor_task_id, "anchor-ops-bot");
+            // 幂等：同名返回既有。
+            let (bot_id2, _) = s.register_bot(&spec, "anchor-other", 200).unwrap();
+            assert_eq!(bot_id, bot_id2);
+            // 状态持久化。
+            s.set_bot_status(&bot_id, BotStatus::Stopped).unwrap();
+        }
+        // 重启：BOT 与状态恢复。
+        {
+            let mut s = SqliteStore::open(&path).unwrap();
+            s.load().unwrap();
+            let bots = s.list_bots();
+            assert_eq!(bots.len(), 1);
+            assert_eq!(bots[0].name, "ops-bot");
+            assert_eq!(bots[0].status, BotStatus::Stopped);
+            assert_eq!(bots[0].tools, vec!["file".to_string(), "shell".to_string()]);
+            assert_eq!(bots[0].risk_budget, Risk::L2);
+            assert_eq!(s.get_bot_by_name("ops-bot").unwrap().anchor_task_id, "anchor-ops-bot");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
