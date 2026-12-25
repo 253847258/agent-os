@@ -246,6 +246,21 @@ fn dispatch(
                 .map_err(|e| RpcError { code: "ToolError".into(), message: e.to_string() })?;
             Ok(serde_json::json!({ "ok": true }))
         }
+        // M9-P5 per-BOT 用量计量。
+        "getBotUsage" => {
+            let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 botId".into(),
+            })?;
+            let u = d.bot_usage(bot_id)
+                .map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({
+                "messages": u.messages,
+                "subagents": u.subagents,
+                "total": u.total(),
+                "byRisk": { "L0": u.by_risk_l0, "L1": u.by_risk_l1, "L2": u.by_risk_l2, "L3": u.by_risk_l3 },
+            }))
+        }
         "spawnSubagent" => {
             let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
                 code: "InvalidParams".into(),

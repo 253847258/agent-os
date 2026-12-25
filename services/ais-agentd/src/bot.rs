@@ -12,6 +12,43 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// BOT 用量报告（M9-P5 复刻 Pi Durable 的「Usage and Cost」：per-conversation 计量）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BotUsage {
+    /// 消息数（bot_message 成功次数）。
+    pub messages: u64,
+    /// 子智能体数（spawn_subagent 成功次数）。
+    pub subagents: u64,
+    /// 按风险分级的消息+子智能体计数（L0-L3）。
+    pub by_risk_l0: u64,
+    pub by_risk_l1: u64,
+    pub by_risk_l2: u64,
+    pub by_risk_l3: u64,
+}
+
+impl BotUsage {
+    /// 记录一次操作（消息或子智能体）。
+    pub fn record(&mut self, risk: ais_core::Risk, is_subagent: bool) {
+        if is_subagent {
+            self.subagents += 1;
+        } else {
+            self.messages += 1;
+        }
+        match risk {
+            ais_core::Risk::L0 => self.by_risk_l0 += 1,
+            ais_core::Risk::L1 => self.by_risk_l1 += 1,
+            ais_core::Risk::L2 => self.by_risk_l2 += 1,
+            ais_core::Risk::L3 => self.by_risk_l3 += 1,
+        }
+    }
+
+    /// 总操作数。
+    pub fn total(&self) -> u64 {
+        self.messages + self.subagents
+    }
+}
+
 /// BOT 状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

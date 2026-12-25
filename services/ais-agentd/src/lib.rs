@@ -15,7 +15,7 @@ pub use ais_core::{
     can_transition, on_unknown_fault, transition, Budget, Risk, StepKind, TaskSpec, TaskStatus,
 };
 
-pub use bot::{Bot, BotError, BotRegistry, BotSpec, BotStatus};
+pub use bot::{Bot, BotError, BotRegistry, BotSpec, BotStatus, BotUsage};
 pub use skills::{parse_skill_md, Skill, SkillError, SkillRegistry};
 pub use tools::{ToolError, ToolRegistry, ToolSpec};
 pub use store::{StatusUpdateOutcome, StoreError, TaskStore};
@@ -44,6 +44,8 @@ pub struct AgentDaemon {
     skills: SkillRegistry,
     /// 工具注册表（M9-P3 复刻 Pi registerTool；BOT 工具白名单在此闭环）。
     tools: ToolRegistry,
+    /// per-BOT 用量计量（M9-P5 复刻 Pi Usage and Cost；内存计数）。
+    bot_usage: std::collections::HashMap<String, BotUsage>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -99,6 +101,7 @@ impl AgentDaemon {
             bot_msg_seq: 0,
             skills: SkillRegistry::new(),
             tools: ToolRegistry::new(),
+            bot_usage: std::collections::HashMap::new(),
         }
     }
 
@@ -340,6 +343,7 @@ impl AgentDaemon {
         let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::Any, false)
             .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
         let _ = self.store.set_bot_status(bot_id, BotStatus::Busy);
+        self.bot_usage.entry(bot_id.to_string()).or_default().record(risk, false);
         Ok(child)
     }
 
@@ -361,6 +365,7 @@ impl AgentDaemon {
         }
         let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::AllSettled, background)
             .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
+        self.bot_usage.entry(bot_id.to_string()).or_default().record(risk, true);
         Ok(child)
     }
 
@@ -495,6 +500,16 @@ impl AgentDaemon {
     /// 信任工具（本机管理员审批后启用）。
     pub fn trust_tool(&mut self, name: &str) -> Result<(), ToolError> {
         self.tools.trust(name)
+    }
+
+    // ---------- M9-P5 per-BOT 用量计量（复刻 Pi Usage and Cost） ----------
+
+    /// 查询 BOT 用量报告（消息/子智能体/风险分布）。
+    pub fn bot_usage(&self, bot_id: &str) -> Result<BotUsage, BotError> {
+        if self.store.get_bot(bot_id).is_none() {
+            return Err(BotError::NotFound(bot_id.to_string()));
+        }
+        Ok(self.bot_usage.get(bot_id).copied().unwrap_or_default())
     }
 }
 
@@ -792,6 +807,32 @@ mod tests {
         d.trust_tool("shell").unwrap();
         let id = d.create_bot(spec).unwrap();
         assert_eq!(d.get_bot(&id).unwrap().tools, vec!["shell".to_string()]);
+    }
+
+    #[test]
+    fn bot_usage_counts_messages_and_subagents_by_risk() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap();
+        // 2 条消息（L1、L2）+ 1 个子智能体（L1，后台）。
+        d.bot_message(&id, "r1", "清理", Risk::L1).unwrap();
+        d.bot_message(&id, "r2", "部署", Risk::L2).unwrap();
+        d.spawn_subagent(&id, spec("sub-1", "sk1"), Risk::L1, true).unwrap();
+        // 1 条越界被拒（不计入用量）。
+        assert!(d.bot_message(&id, "r3", "rm -rf /", Risk::L3).is_err());
+
+        let u = d.bot_usage(&id).unwrap();
+        assert_eq!(u.messages, 2);
+        assert_eq!(u.subagents, 1);
+        assert_eq!(u.total(), 3);
+        assert_eq!(u.by_risk_l1, 2, "2 个 L1（消息+子智能体）");
+        assert_eq!(u.by_risk_l2, 1);
+        assert_eq!(u.by_risk_l3, 0, "被拒操作不计入用量");
+    }
+
+    #[test]
+    fn bot_usage_unknown_bot_is_error() {
+        let d = AgentDaemon::new();
+        assert!(matches!(d.bot_usage("nope"), Err(BotError::NotFound(_))));
     }
 
     // ---------- M9-P2 协作制补全 ----------
