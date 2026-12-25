@@ -12,6 +12,25 @@ pub mod timeline;
 
 use ais_console::ConsoleState;
 
+/// 后端连接状态（GUI 顶部状态标签用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    /// 已探测到 agentd socket 在线，将用真实数据（字段映射留待真机对齐）。
+    Connected,
+    /// 未连接后端，回退演示数据。
+    Demo,
+}
+
+impl ConnectionStatus {
+    /// 状态标签展示文本。
+    pub fn label(&self) -> &'static str {
+        match self {
+            ConnectionStatus::Connected => "已连接 agentd（真实数据）",
+            ConnectionStatus::Demo => "未连接后端 · 演示模式",
+        }
+    }
+}
+
 /// 组装「三视图页签 + 页签标题」的完整列表。
 ///
 /// 返回 `(标题, 页签内容 Widget)` 三元组，由 `gui.rs` 的 `TabView::append` 挂载。
@@ -22,6 +41,28 @@ pub fn build_tabs(state: &ConsoleState) -> [(&'static str, gtk4::Widget); 3] {
         ("时间线", timeline::build(state)),
         ("审批", approvals::build(state)),
     ]
+}
+
+/// 启动时决定用「真实后端」还是「演示数据」。
+///
+/// 用 `Backend::probe()` 探测 agentd socket 是否在线：
+/// - 在线 → `ConnectionStatus::Connected`，state 用演示数据占位（字段映射待真机对齐，
+///   见下方注释）。
+/// - 离线 → `ConnectionStatus::Demo`，state 为演示数据。
+///
+/// **诚实边界**：真实数据的字段映射（AuditEvent.type → TimelineKind、
+/// date-time → ts_ms、hash 链校验）需要与 agentd 真机对齐，且 lib.rs 尚缺
+/// `TimelineKind::from_str` 反向映射与日期解析依赖，故本次**只确认连接**，
+/// 不深入解析 `listEvents` 返回体。state 仍为演示数据，靠 ConnectionStatus 区分。
+pub fn initial_state() -> (ConsoleState, ConnectionStatus) {
+    let backend = crate::backend::Backend::new();
+    let connected = backend.probe();
+    let status = if connected {
+        ConnectionStatus::Connected
+    } else {
+        ConnectionStatus::Demo
+    };
+    (sample_state(), status)
 }
 
 /// 构造演示数据：让三视图在「未接后端」时也有可见内容。

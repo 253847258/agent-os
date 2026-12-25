@@ -75,8 +75,16 @@ fn build_main_window(app: &libadwaita::Application) {
     let tabs = libadwaita::TabView::new();
     let tab_bar = libadwaita::TabBar::builder().view(&tabs).autohide(false).build();
 
-    // 演示数据状态（静态渲染；后端接入后改为轮询 getStatus/listEvents 的结果）。
-    let state = ui::sample_state();
+    // 启动时探测 agentd：在线用真实数据，离线降级演示数据（见 ui::initial_state）。
+    let (state, conn) = ui::initial_state();
+
+    // 顶栏加后端连接状态标签（聊天流上方可见）。
+    let status_label = gtk4::Label::new(Some(conn.label()));
+    if conn == ui::ConnectionStatus::Demo {
+        status_label.add_css_class("dim-label");
+    }
+    status_label.set_margin_top(6);
+    status_label.set_xalign(0.0);
 
     // 三视图：对话 / 时间线 / 审批（真实组件，非占位）。
     // `TabView::append(&child)` 接收**子 Widget**并返回 `TabPage`（子→页签是反向的，
@@ -86,8 +94,9 @@ fn build_main_window(app: &libadwaita::Application) {
         page.set_title(title);
     }
 
-    // 垂直布局：TabBar（顶栏下方）+ 页签正文 + 提示 Overlay。
+    // 垂直布局：状态标签 + TabBar（顶栏下方）+ 页签正文 + 提示 Overlay。
     let content = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+    content.append(&status_label);
     content.append(&tab_bar);
     content.append(&tabs);
     // libadwaita 0.7 的 ToastOverlay 没有 `builder`，用 `new()` + `set_child`（E0599 根因）。

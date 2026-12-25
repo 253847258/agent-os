@@ -33,6 +33,15 @@ impl Backend {
         Backend { socket }
     }
 
+    /// 探测 agentd socket 是否可连（不发起 RPC，仅 TCP/Unix 连接试探）。
+    ///
+    /// 用于 GUI 启动时判断「已连接后端」还是「降级演示模式」。连接成功即关闭，
+    /// 避免在 agentd 尚未 ready 时误发请求。
+    pub fn probe(&self) -> bool {
+        use std::os::unix::net::UnixStream;
+        UnixStream::connect(&self.socket).is_ok()
+    }
+
     /// 发起任务 → 返回 `taskId`。params 对齐 contracts/agentd.yaml `submitTask(TaskSpec)`。
     pub fn submit_task(&self, intent: &str, role: &str) -> Result<String, String> {
         let r = ais_rpc::call(
@@ -117,5 +126,12 @@ mod tests {
     fn backend_accepts_custom_socket() {
         let b = Backend::with_socket("/tmp/test.sock".to_string());
         assert_eq!(b.socket, "/tmp/test.sock");
+    }
+
+    #[test]
+    fn backend_probe_returns_false_when_socket_missing() {
+        // 指向一个不存在的路径：应探测失败（本机测试无需真实 agentd）。
+        let b = Backend::with_socket("/tmp/ais-nonexistent-9f8e7d.sock".to_string());
+        assert!(!b.probe(), "不存在的 socket 应探测失败");
     }
 }
