@@ -380,6 +380,48 @@ impl AgentDaemon {
         aborted.push(task_id.to_string());
         Ok(aborted)
     }
+
+    // ---------- M9-P2 compaction 触发器（长会话摘要的纯逻辑判定） ----------
+
+    /// BOT 会话长度：anchor 下的子任务总数（消息 + 子智能体）。
+    pub fn bot_conversation_len(&self, bot_id: &str) -> Result<usize, BotError> {
+        let bot = self.store.get_bot(bot_id).ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        Ok(self.store.get_children(&bot.anchor_task_id).len())
+    }
+
+    /// 是否建议压缩（compaction）：非终态子任务数超过 `max_open_tasks`。
+    /// 真实摘要在编排器层调 served 完成；此处只做阈值判定（纯逻辑可测）。
+    pub fn bot_needs_compaction(&self, bot_id: &str, max_open_tasks: usize) -> Result<bool, BotError> {
+        let bot = self.store.get_bot(bot_id).ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        let open = self
+            .store
+            .get_children(&bot.anchor_task_id)
+            .iter()
+            .filter(|c| {
+                let status = self.status(&c.child_id).unwrap_or(TaskStatus::Queued);
+                !is_terminal(status)
+            })
+            .count();
+        Ok(open > max_open_tasks)
+    }
+
+    /// 压缩候选：按创建序返回**最旧的终态**子任务（可折叠进摘要），保留最近 `keep` 个。
+    /// 对齐 Pi compaction 语义：折叠旧轮次、保留近期上下文。
+    pub fn compaction_candidates(&self, bot_id: &str, keep: usize) -> Result<Vec<String>, BotError> {
+        let bot = self.store.get_bot(bot_id).ok_or_else(|| BotError::NotFound(bot_id.to_string()))?;
+        let mut children = self.store.get_children(&bot.anchor_task_id);
+        children.sort_by_key(|c| c.child_id.clone()); // 近似创建序（id 含序号）
+        let terminal: Vec<String> = children
+            .iter()
+            .filter(|c| {
+                let status = self.status(&c.child_id).unwrap_or(TaskStatus::Queued);
+                is_terminal(status)
+            })
+            .map(|c| c.child_id.clone())
+            .collect();
+        let take_n = terminal.len().saturating_sub(keep);
+        Ok(terminal.into_iter().take(take_n).collect())
+    }
 }
 
 /// abort 的目标迁移：未执行态直接拒绝，执行态走回滚。
@@ -721,6 +763,31 @@ mod tests {
         let third = d.bot_message(&id, "req-43", "部署 nginx", Risk::L1).unwrap();
         assert_ne!(first, third);
         assert_eq!(d.store.get_children(&bot.anchor_task_id).len(), 2);
+    }
+
+    #[test]
+    fn compaction_trigger_and_candidates() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap();
+        // 3 条消息（均未完成）。
+        for i in 0..3 {
+            d.bot_message(&id, &format!("req-{i}"), "x", Risk::L1).unwrap();
+        }
+        assert_eq!(d.bot_conversation_len(&id).unwrap(), 3);
+        assert!(d.bot_needs_compaction(&id, 2).unwrap(), "3 个打开 > 阈值 2");
+
+        // 完成 2 条后：打开数 1，不再需要压缩；但候选可折叠最旧的 1 条（保留 1）。
+        let bot = d.get_bot(&id).unwrap();
+        let children = d.store.get_children(&bot.anchor_task_id);
+        for c in children.iter().take(2) {
+            for to in [TaskStatus::Planning, TaskStatus::NeedsApproval, TaskStatus::Executing, TaskStatus::Verifying, TaskStatus::Completed] {
+                let _ = d.transition(&c.child_id, to);
+            }
+        }
+        assert!(!d.bot_needs_compaction(&id, 2).unwrap(), "完成 2 条后打开数 1 ≤ 阈值");
+        let candidates = d.compaction_candidates(&id, 1).unwrap();
+        assert_eq!(candidates.len(), 1, "2 条终态保留 1 → 1 条候选");
+        assert_eq!(candidates[0], children[0].child_id, "候选应是最旧的那条");
     }
 
     #[test]
