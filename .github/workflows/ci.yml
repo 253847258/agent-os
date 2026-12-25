@@ -57,3 +57,26 @@ jobs:
           for f in distro/*.sh; do
             bash -n "$f" && echo "✓ $f 语法 OK"
           done
+
+  # 对话工作台 GTK4 编译验证：装 gtk4 系统库，用 --features gtk4 编译 console。
+  # 关键：console 的 gui.rs/backend.rs 是本机 arm 上「写了但从未编译过」的代码，
+  # 此 job 在真正的 x86+GNOME 环境验证它能编译通过。
+  gtk4-build:
+    name: console GTK4 build (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install GTK4 system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libadwaita-1-dev
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build console with gtk4 feature
+        run: cargo build -p ais-console --features gtk4
+
