@@ -1,0 +1,28 @@
+# ais-sshguard 服务契约草案（语义模型；实现走本地 socket JSON-RPC）
+# SSH 会话命令审批守卫（M8-S1 服务器自动化安全核心）。
+apiVersion: ais/contracts/v1
+kind: SshguardAPI
+version: 0.1.0
+description: SSH 会话命令级审批：只读直通，写命令默认拒绝须批准
+
+riskModel:
+  # classify(command) -> Risk 纯函数：
+  L0: 只读/诊断（ls/cat/top/df…）—— 直通放行（仍登记审计）
+  L1: 本机低风险写（mkdir/mv/cp/rm 单文件/git…）—— 单审
+  L2: 系统级变更（包管理/systemctl/用户/网络/curl|sh…）—— 需审批
+  L3: 危险不可逆（rm -rf/mkfs/dd/关停/fork bomb…）—— 强制双人审批
+
+rpc:
+  - openSession(sessionId) -> ok
+  - closeSession(sessionId) -> ok          # 会话内未决审批失效
+  - checkCommand(sessionId, seq, command) -> { decision: allowed|pending, risk, approvalId? }
+  - approveCommand(approvalId) -> { status: approved }
+  - denyCommand(approvalId) -> { status: denied }
+  - getPending() -> { items: [CommandRecord] }
+  - getRecords() -> { items: [CommandRecord] }  # 审计流（含直通的 L0）
+
+security:
+  default: deny        # 写命令默认拒绝
+  idempotency: (sessionId, seq) 幂等，重放安全
+  session: 会话关闭后未决审批不可再批
+  audit: 全部命令（含直通 L0）进审计流

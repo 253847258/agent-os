@@ -115,6 +115,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ais-sshguard"
+version = "0.1.0"
+dependencies = [
+ "ais-core",
+ "ais-rpc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
