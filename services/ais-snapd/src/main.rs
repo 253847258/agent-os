@@ -16,7 +16,7 @@ fn main() {
     match std::env::var("AIS_SNAPD_SOCK") {
         Ok(sock) if !sock.is_empty() => {
             eprintln!("[ais-snapd] RPC 监听 {sock}");
-            if let Err(e) = serve_rpc(ctx, &sock) {
+            if let Err(e) = serve_rpc(ctx, ais_snapd::PackageRegistry::new(), &sock) {
                 eprintln!("[ais-snapd] RPC 服务失败: {e}");
                 std::process::exit(1);
             }

@@ -27,6 +27,9 @@ use ais_core::{on_unknown_fault, transition, TaskStatus};
 use std::collections::HashMap;
 
 pub mod rpc;
+pub mod packages;
+
+pub use packages::{fingerprint_of, sign_package, verify_ed25519, Package, PackageRegistry, PackageStatus};
 
 /// 变更前状态快照：记录某路径在被改动前的完整元信息。
 ///
@@ -264,6 +267,8 @@ impl ExecutionContext {
     ///
     /// 与 [`ExecutionContext::snapshot`] 的区别在于显式落 `version` 与 `checksum`，
     /// 满足 M3「时间戳 + 版本 + 校验和」的可靠快照语义。返回该快照 id。
+    // 既有 API：8 参数为快照语义需要，保持签名稳定（clippy 局部豁免）。
+    #[allow(clippy::too_many_arguments)]
     pub fn snapshot_full(
         &mut self,
         id: impl Into<String>,

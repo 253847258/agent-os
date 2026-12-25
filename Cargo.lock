@@ -131,6 +131,8 @@ version = "0.1.0"
 dependencies = [
  "ais-core",
  "ais-rpc",
+ "ed25519-dalek",
+ "serde",
  "serde_json",
 ]
 

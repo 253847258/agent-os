@@ -4,27 +4,81 @@
 // 已实现：snapshot / ensureSnapshot / applyChange / rollback / listSnapshots。
 // 有状态组件用 `Arc<Mutex<ExecutionContext>>` 包住，串行化所有变更与回滚。
 
-use crate::{EnsureOutcome, ExecutionContext, ExecutionOutcome, RollbackOutcome};
+use crate::{EnsureOutcome, ExecutionContext, ExecutionOutcome, Package, PackageRegistry, RollbackOutcome};
 use ais_rpc::{serve, RpcError};
 use std::sync::{Arc, Mutex};
 
 /// 把 `ExecutionContext` 以 RPC 服务暴露在 `socket_path`。
 /// 返回 `io::Error` 表示 socket 绑定失败；其余错误经 handler 转成 RPC 错误响应。
-pub fn serve_rpc(ctx: ExecutionContext, socket_path: &str) -> std::io::Result<()> {
+pub fn serve_rpc(
+    ctx: ExecutionContext,
+    packages: PackageRegistry,
+    socket_path: &str,
+) -> std::io::Result<()> {
     let ctx = Arc::new(Mutex::new(ctx));
+    let packages = Arc::new(Mutex::new(packages));
     serve(socket_path, move |req| {
         let mut c = ctx.lock().expect("snapd ctx lock");
-        dispatch(&mut c, &req.method, &req.params)
+        let mut pkgs = packages.lock().expect("snapd packages lock");
+        dispatch(&mut c, &mut pkgs, &req.method, &req.params)
     })
 }
 
 /// 方法分发：按 method 名路由到 `ExecutionContext` 的对应操作。
 fn dispatch(
     c: &mut ExecutionContext,
+    pkgs: &mut PackageRegistry,
     method: &str,
     params: &serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     match method {
+        // M9-P3 签名包（复刻 Pi packages + 审批启用）。
+        "installPackage" => {
+            let package: Package =
+                serde_json::from_value(params.get("package").cloned().unwrap_or(serde_json::Value::Null))
+                    .map_err(|e| RpcError { code: "InvalidParams".into(), message: format!("package 解析失败：{e}") })?;
+            let signature = params.get("signature").and_then(|v| v.as_str()).unwrap_or("");
+            let status = pkgs.install(package, signature);
+            Ok(serde_json::json!({ "status": status.as_str() }))
+        }
+        "approvePackage" => {
+            let name = str_param(params, "name")?;
+            let version = str_param(params, "version")?;
+            Ok(serde_json::json!({ "status": pkgs.approve(&name, &version).as_str() }))
+        }
+        "rejectPackage" => {
+            let name = str_param(params, "name")?;
+            let version = str_param(params, "version")?;
+            Ok(serde_json::json!({ "status": pkgs.reject(&name, &version).as_str() }))
+        }
+        "getPendingPackages" => {
+            let items: Vec<_> = pkgs
+                .pending()
+                .iter()
+                .map(|p| serde_json::json!({
+                    "name": p.name, "version": p.version,
+                    "skills": p.skills, "tools": p.tools,
+                    "publisherFingerprint": p.publisher_fingerprint,
+                }))
+                .collect();
+            Ok(serde_json::json!({ "items": items }))
+        }
+        "getActivePackages" => {
+            let items: Vec<_> = pkgs
+                .active()
+                .iter()
+                .map(|p| serde_json::json!({
+                    "name": p.name, "version": p.version,
+                    "skills": p.skills, "tools": p.tools,
+                }))
+                .collect();
+            Ok(serde_json::json!({ "items": items }))
+        }
+        "trustPublisher" => {
+            let fingerprint = str_param(params, "fingerprint")?;
+            pkgs.trust_publisher(&fingerprint);
+            Ok(serde_json::json!({ "ok": true }))
+        }
         "snapshot" => {
             let (id, path, before_hash, ts, task_id) = parse_snapshot_fields(params, "*")?;
             let snap_id = c.snapshot(id, &path, before_hash, ts, task_id);
@@ -187,7 +241,7 @@ mod tests {
 
         let serve_path = path_s.clone();
         let handle = std::thread::spawn(move || {
-            let _ = serve_rpc(ExecutionContext::new(), &serve_path);
+            let _ = serve_rpc(ExecutionContext::new(), PackageRegistry::new(), &serve_path);
         });
         // 等 socket 就绪。
         for _ in 0..100 {
@@ -239,7 +293,7 @@ mod tests {
 
         let serve_path = path_s.clone();
         let handle = std::thread::spawn(move || {
-            let _ = serve_rpc(ExecutionContext::new(), &serve_path);
+            let _ = serve_rpc(ExecutionContext::new(), PackageRegistry::new(), &serve_path);
         });
         for _ in 0..100 {
             if std::path::Path::new(&path_s).exists() {
@@ -279,7 +333,7 @@ mod tests {
         let _ = std::fs::remove_file(&path_s);
         let serve_path = path_s.clone();
         let handle = std::thread::spawn(move || {
-            let _ = serve_rpc(ExecutionContext::new(), &serve_path);
+            let _ = serve_rpc(ExecutionContext::new(), PackageRegistry::new(), &serve_path);
         });
         for _ in 0..100 {
             if std::path::Path::new(&path_s).exists() {
