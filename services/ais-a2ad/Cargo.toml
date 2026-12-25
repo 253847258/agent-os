@@ -16,3 +16,6 @@ path = "src/main.rs"
 ais-rpc = { path = "../../rpc" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Ed25519 身份：聚群成员签名验签（P2 安全核心，规划书 §4.2「agent 身份」）。
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }

@@ -11,10 +11,13 @@
 //! 本阶段为**纯 Rust 核心**（本机可完整编译测试）：AgentCard + InboundGate（审批守卫）
 //! + 群成员信任表 + RPC 骨架。HTTP/SSE 传输与 mDNS 群目录留待 x86 真机阶段。
 
+pub mod identity;
 pub mod rpc;
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+pub use identity::AgentIdentity;
 
 /// 能力条目（对齐 A2A AgentCard.capabilities 的简化形态）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +234,8 @@ pub struct A2aDaemon {
     /// 出站请求队列（本机 → 群成员，同样默认拒绝）。
     outbound: HashMap<String, OutboundRequest>,
     outbound_seq: u64,
+    /// 本机 Ed25519 身份（出站签名用）；None = 未生成（出站不签名）。
+    identity: Option<AgentIdentity>,
 }
 
 impl A2aDaemon {
@@ -242,7 +247,16 @@ impl A2aDaemon {
             approval_seq: 0,
             outbound: HashMap::new(),
             outbound_seq: 0,
+            identity: None,
         }
+    }
+
+    /// 带本机身份的守护（P2 签名模式）：出站自动签名，AgentCard 指纹自动填充。
+    pub fn with_identity(mut card: AgentCard, identity: AgentIdentity) -> Self {
+        card.public_key_fingerprint = identity.fingerprint();
+        let mut d = Self::new(card);
+        d.identity = Some(identity);
+        d
     }
 
     /// 本机身份卡。
@@ -257,23 +271,45 @@ impl A2aDaemon {
 
     /// 入站请求入口（sendTask/写方法）：
     /// 未信任成员 → Denied；已信任 → Pending（默认拒绝，须批准）。
+    ///
+    /// **P2 验签语义（fail-closed）**：若信任表内成员的 Card 带公钥指纹，
+    /// 则 `signature` 必须存在且对 canonical payload 验签通过，否则一律 Denied
+    /// （身份冒充防护，即使 trusted=true）。成员无指纹时为 M7 遗留态（不验签）。
+    ///
+    /// canonical payload = `serde_json::to_string(params 去掉 signature 字段)`：
+    /// serde_json 默认 Value::Object 按键排序，两侧同一内容序列化字节一致。
     pub fn inbound(
         &mut self,
         from_agent: &str,
         method: &str,
         params: serde_json::Value,
+        signature: Option<&str>,
     ) -> Decision {
         // 只读白名单直通（无需信任关系，仅查询本机公开信息）。
         if self.gate.is_read_only(method) {
             return Decision::Allowed;
         }
         // 写操作：未信任成员一律拒绝（不生成审批项）。
-        let trusted = self.peers.get(from_agent).map(|p| p.trusted).unwrap_or(false);
-        if !trusted {
-            return Decision::Denied;
+        let peer = match self.peers.get(from_agent) {
+            Some(p) if p.trusted => p,
+            _ => return Decision::Denied,
+        };
+        // 剥离 signature，验签后再入队（队内只存干净 params）。
+        let mut clean = params.clone();
+        clean.as_object_mut().map(|m| m.remove("signature"));
+        // 成员有指纹 → 强制验签。
+        if !peer.card.public_key_fingerprint.is_empty() {
+            let payload = serde_json::to_string(&clean).unwrap_or_default();
+            let ok = match signature {
+                Some(sig) => AgentIdentity::verify(&peer.card.public_key_fingerprint, payload.as_bytes(), sig),
+                None => false,
+            };
+            if !ok {
+                return Decision::Denied;
+            }
         }
         let approval_id = self.next_approval_id();
-        self.gate.inbound(&approval_id, from_agent, method, params)
+        self.gate.inbound(&approval_id, from_agent, method, clean)
     }
 
     /// 本机管理员批准一条入站请求；批准后调用方可下发执行。
@@ -373,6 +409,16 @@ impl A2aDaemon {
     pub fn get_outbound(&self, approval_id: &str) -> Option<&OutboundRequest> {
         self.outbound.get(approval_id)
     }
+
+    /// 用本机身份对出站 payload 签名；无身份时返回 None（M7 遗留态不签名）。
+    ///
+    /// payload 必须为**最终发送的 params**（含注入的 fromAgent 等全部字段，
+    /// 不含 signature），与对端验签的 canonical 形式一致。
+    pub fn sign_payload(&self, params: &serde_json::Value) -> Option<String> {
+        let id = self.identity.as_ref()?;
+        let payload = serde_json::to_string(params).ok()?;
+        Some(id.sign(payload.as_bytes()))
+    }
 }
 
 #[cfg(test)]
@@ -404,15 +450,15 @@ mod tests {
     fn read_only_methods_are_allowed_without_trust() {
         let mut d = A2aDaemon::new(card("me"));
         // 未登记成员查只读信息：直通。
-        assert_eq!(d.inbound("stranger", "tasks.status", serde_json::json!({})), Decision::Allowed);
-        assert_eq!(d.inbound("stranger", "getAgentCard", serde_json::json!({})), Decision::Allowed);
+        assert_eq!(d.inbound("stranger", "tasks.status", serde_json::json!({}), None), Decision::Allowed);
+        assert_eq!(d.inbound("stranger", "getAgentCard", serde_json::json!({}), None), Decision::Allowed);
     }
 
     #[test]
     fn untrusted_write_is_denied_without_approval_item() {
         let mut d = A2aDaemon::new(card("me"));
         // 未信任成员的写操作：拒绝，且不产生审批项（不给陌生方占审批队列的机会）。
-        assert_eq!(d.inbound("stranger", "sendTask", serde_json::json!({"intent": "rm -rf /"})), Decision::Denied);
+        assert_eq!(d.inbound("stranger", "sendTask", serde_json::json!({"intent": "rm -rf /"}), None), Decision::Denied);
         assert!(d.pending().is_empty());
     }
 
@@ -421,7 +467,7 @@ mod tests {
         let mut d = A2aDaemon::new(card("me"));
         d.register_peer(card("peer-a"), true);
 
-        let decision = d.inbound("peer-a", "sendTask", serde_json::json!({"intent": "部署 nginx"}));
+        let decision = d.inbound("peer-a", "sendTask", serde_json::json!({"intent": "部署 nginx"}), None);
         let approval_id = match &decision {
             Decision::Pending { approval_id } => approval_id.clone(),
             other => panic!("应为 Pending，实际 {other:?}"),
@@ -442,7 +488,7 @@ mod tests {
     fn denied_cannot_be_approved_later() {
         let mut d = A2aDaemon::new(card("me"));
         d.register_peer(card("peer-a"), true);
-        let decision = d.inbound("peer-a", "sendTask", serde_json::json!({}));
+        let decision = d.inbound("peer-a", "sendTask", serde_json::json!({}), None);
         let approval_id = match decision {
             Decision::Pending { approval_id } => approval_id,
             other => panic!("应为 Pending，实际 {other:?}"),
@@ -514,5 +560,84 @@ mod tests {
         };
         assert_eq!(d.deny_outbound(&approval_id), Decision::Denied);
         assert_eq!(d.approve_outbound(&approval_id), Decision::Denied);
+    }
+
+    // ---------- P2 验签（身份冒充防护，fail-closed） ----------
+
+    /// 造一个带指纹的 peer card。
+    fn fingerprint_card(name: &str, fp: &str) -> AgentCard {
+        let mut c = card(name);
+        c.public_key_fingerprint = fp.to_string();
+        c
+    }
+
+    #[test]
+    fn signed_inbound_with_matching_fingerprint_is_pending() {
+        let peer_id = AgentIdentity::generate();
+        let mut d = A2aDaemon::new(card("me"));
+        d.register_peer(fingerprint_card("peer-a", &peer_id.fingerprint()), true);
+
+        let params = serde_json::json!({"fromAgent": "peer-a", "intent": "部署 nginx"});
+        let sig = peer_id.sign(serde_json::to_string(&params).unwrap().as_bytes());
+
+        let decision = d.inbound("peer-a", "sendTask", params, Some(&sig));
+        assert!(matches!(decision, Decision::Pending { .. }), "验签通过应为 Pending，实际 {decision:?}");
+    }
+
+    #[test]
+    fn inbound_without_signature_is_denied_when_peer_has_fingerprint() {
+        let peer_id = AgentIdentity::generate();
+        let mut d = A2aDaemon::new(card("me"));
+        d.register_peer(fingerprint_card("peer-a", &peer_id.fingerprint()), true);
+
+        let decision = d.inbound(
+            "peer-a",
+            "sendTask",
+            serde_json::json!({"fromAgent": "peer-a", "intent": "x"}),
+            None, // 无签名
+        );
+        assert_eq!(decision, Decision::Denied, "有指纹成员缺签名必须拒绝");
+    }
+
+    #[test]
+    fn inbound_with_wrong_signature_is_denied() {
+        let peer_id = AgentIdentity::generate();
+        let attacker = AgentIdentity::generate(); // 冒充者
+        let mut d = A2aDaemon::new(card("me"));
+        d.register_peer(fingerprint_card("peer-a", &peer_id.fingerprint()), true);
+
+        let params = serde_json::json!({"fromAgent": "peer-a", "intent": "x"});
+        let fake_sig = attacker.sign(serde_json::to_string(&params).unwrap().as_bytes());
+
+        let decision = d.inbound("peer-a", "sendTask", params, Some(&fake_sig));
+        assert_eq!(decision, Decision::Denied, "冒充者签名必须拒绝");
+    }
+
+    #[test]
+    fn tampered_params_fail_verification() {
+        let peer_id = AgentIdentity::generate();
+        let mut d = A2aDaemon::new(card("me"));
+        d.register_peer(fingerprint_card("peer-a", &peer_id.fingerprint()), true);
+
+        let params = serde_json::json!({"fromAgent": "peer-a", "intent": "部署 nginx"});
+        let sig = peer_id.sign(serde_json::to_string(&params).unwrap().as_bytes());
+        // 传输中被篡改 intent。
+        let tampered = serde_json::json!({"fromAgent": "peer-a", "intent": "rm -rf /"});
+        assert_eq!(d.inbound("peer-a", "sendTask", tampered, Some(&sig)), Decision::Denied);
+    }
+
+    #[test]
+    fn sign_payload_roundtrip_between_two_identities() {
+        // 本机 A 签名出站 payload；对端 B 用 A 的指纹验签。
+        let a_id = AgentIdentity::generate();
+        let a = A2aDaemon::with_identity(card("ai.agentos.a"), a_id);
+        let fp_a = a.card().public_key_fingerprint.clone();
+        assert!(!fp_a.is_empty(), "with_identity 应自动填充指纹");
+
+        let params = serde_json::json!({"fromAgent": "ai.agentos.a", "intent": "部署 nginx"});
+        let sig = a.sign_payload(&params).expect("有身份应能签名");
+
+        let payload = serde_json::to_string(&params).unwrap();
+        assert!(AgentIdentity::verify(&fp_a, payload.as_bytes(), &sig));
     }
 }

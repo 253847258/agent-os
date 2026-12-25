@@ -33,8 +33,9 @@ fn dispatch(
         "getAgentCard" => Ok(serde_json::to_value(d.card()).map_err(json_err)?),
         "sendTask" => {
             let from_agent = str_param(params, "fromAgent")?;
-            // 入站写操作：默认拒绝语义在 daemon.inbound 内。
-            match d.inbound(from_agent, "sendTask", params.clone()) {
+            let signature = params.get("signature").and_then(|v| v.as_str());
+            // 入站写操作：默认拒绝语义在 daemon.inbound 内（含 P2 验签 fail-closed）。
+            match d.inbound(from_agent, "sendTask", params.clone(), signature) {
                 Decision::Allowed => Err(RpcError {
                     code: "ProtocolError".into(),
                     message: "sendTask 是写操作，不应直通（内部错误）".into(),
@@ -181,6 +182,10 @@ fn dispatch_outbound(d: &A2aDaemon, approval_id: &str) -> serde_json::Value {
     // 注入本机身份：对端入站守卫以此判定信任关系。
     let mut params = req.params.clone();
     params["fromAgent"] = serde_json::Value::String(d.card().name.clone());
+    // P2 出站签名：对最终 params（含 fromAgent）签名，对端验签。
+    if let Some(sig) = d.sign_payload(&params) {
+        params["signature"] = serde_json::Value::String(sig);
+    }
     let peers = d.peers();
     let peer = match peers.iter().find(|p| p.card.name == to_agent) {
         Some(p) => *p,
@@ -278,21 +283,30 @@ mod tests {
         assert!(err.message.contains("驳回"), "实际: {}", err.message);
     }
 
-    /// 端到端聚群链路：本机 A 批准出站 → 任务送达 peer B 的 socket →
-    /// B 侧生成入站待审批项（B 信任 A）。验证「未批不通信」双闸全链路。
+    /// 端到端聚群链路（P2 签名版）：本机 A 批准出站（自动签名）→ 任务送达 peer B
+    /// 的 socket → B 验签（B 信任 A 的公钥指纹）→ B 生成入站待审批项。
+    /// 验证「未批不通信 + 身份验签」全链路。
     #[test]
     fn outbound_approved_reaches_peer_as_pending_inbound() {
-        // B 起服务（socket 文件）。
+        // 双方身份。
+        let a_id = crate::AgentIdentity::generate();
+        let a_card = card("ai.agentos.a");
+        let a_fingerprint = a_id.fingerprint();
+
+        // B 起服务（socket 文件）。B 信任 A 的指纹。
         let b_sock = std::env::temp_dir().join(format!("ais-a2ad-e2e-b-{}.sock", std::process::id()));
         let b_sock_s = b_sock.to_string_lossy().to_string();
         let _ = std::fs::remove_file(&b_sock_s);
 
-        // B 的身份卡 + 信任表：B 信任 A（card 名 "ai.agentos.a"）。
-        let b_card = card("ai.agentos.b");
         let b_serve = b_sock_s.clone();
+        let a_fp = a_fingerprint.clone();
         let b_handle = std::thread::spawn(move || {
+            let b_card = card("ai.agentos.b");
             let mut b = A2aDaemon::new(b_card);
-            b.register_peer(card("ai.agentos.a"), true);
+            // B 信任 A：Card 带 A 的公钥指纹（验签锚点）。
+            let mut a_peer = card("ai.agentos.a");
+            a_peer.public_key_fingerprint = a_fp;
+            b.register_peer(a_peer, true);
             let _ = serve_rpc(b, &b_serve, String::new());
         });
         for _ in 0..100 {
@@ -302,8 +316,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        // A：注册 B 为已信任 peer（url = B 的 socket）。
-        let mut a = A2aDaemon::new(card("ai.agentos.a"));
+        // A：带身份（出站自动签名）+ 注册 B 为已信任 peer（url = B 的 socket）。
+        let mut a = A2aDaemon::with_identity(a_card, a_id);
         let mut b_peer_card = card("ai.agentos.b");
         b_peer_card.url = format!("unix:{b_sock_s}");
         a.register_peer(b_peer_card, true);
@@ -319,7 +333,7 @@ mod tests {
         assert_eq!(r["status"], "pending");
         let outbound_id = r["outboundId"].as_str().unwrap().to_string();
 
-        // A 批准 → 自动调用 B 的 socket。
+        // A 批准 → 自动签名并调用 B 的 socket。
         let approved = dispatch(
             &mut a,
             "approveOutbound",
@@ -330,10 +344,52 @@ mod tests {
         assert_eq!(approved["status"], "approved");
         assert_eq!(approved["dispatch"]["dispatched"], true, "出站应成功送达: {approved}");
 
-        // B 侧：生成入站待审批项（B 信任 A，写操作 → Pending）。
+        // B 侧：验签通过（A 的指纹匹配）→ 生成入站待审批项。
         let b_pending = ais_rpc::call(&b_sock_s, "getPending", serde_json::json!({})).expect("查询 B 待审批");
         assert_eq!(b_pending["items"].as_array().unwrap().len(), 1);
         assert_eq!(b_pending["items"][0]["fromAgent"], "ai.agentos.a");
+
+        let _ = b_handle;
+        let _ = std::fs::remove_file(&b_sock_s);
+    }
+
+    /// 身份冒充防护端到端：攻击者 C 伪造 A 的名字发消息（无 A 的签名）→ B 拒绝。
+    #[test]
+    fn spoofed_agent_without_signature_is_rejected_by_peer() {
+        let b_sock = std::env::temp_dir().join(format!("ais-a2ad-spoof-b-{}.sock", std::process::id()));
+        let b_sock_s = b_sock.to_string_lossy().to_string();
+        let _ = std::fs::remove_file(&b_sock_s);
+
+        let real_a_fp = crate::AgentIdentity::generate().fingerprint();
+        let b_serve = b_sock_s.clone();
+        let a_fp = real_a_fp.clone();
+        let b_handle = std::thread::spawn(move || {
+            let mut b = A2aDaemon::new(card("ai.agentos.b"));
+            let mut a_peer = card("ai.agentos.a");
+            a_peer.public_key_fingerprint = a_fp; // B 信任 A 的真实指纹
+            b.register_peer(a_peer, true);
+            let _ = serve_rpc(b, &b_serve, String::new());
+        });
+        for _ in 0..100 {
+            if std::path::Path::new(&b_sock_s).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // 冒充者 C：无 A 的私钥，以 fromAgent="ai.agentos.a" 发写请求。
+        let spoof = ais_rpc::call(
+            &b_sock_s,
+            "sendTask",
+            serde_json::json!({"fromAgent": "ai.agentos.a", "intent": "rm -rf /"}),
+        );
+        assert!(spoof.is_err(), "冒充请求应被拒绝（验签失败）: {spoof:?}");
+        let err = spoof.unwrap_err();
+        assert!(err.contains("拒绝"), "实际: {err}");
+
+        // B 的审批队列为空（拒绝不进队列）。
+        let pending = ais_rpc::call(&b_sock_s, "getPending", serde_json::json!({})).unwrap();
+        assert_eq!(pending["items"].as_array().unwrap().len(), 0);
 
         let _ = b_handle;
         let _ = std::fs::remove_file(&b_sock_s);
