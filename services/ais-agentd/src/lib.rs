@@ -290,9 +290,13 @@ impl AgentDaemon {
 
     /// 向 BOT 提一条消息：在其 anchor 下创建子任务（对齐 Pi submit input）。
     /// 消息子任务 policy=Any（每条消息独立；anchor 为后台常驻不阻塞）。
+    ///
+    /// **replay-safe（M9-P2）**：`request_id` 为幂等键——同一 request_id 重放
+    /// 返回既有子任务 id（对齐 Pi 崩溃后重放复用同一子体的语义）。
     pub fn bot_message(
         &mut self,
         bot_id: &str,
+        request_id: &str,
         input: &str,
         risk: Risk,
     ) -> Result<String, BotError> {
@@ -306,7 +310,8 @@ impl AgentDaemon {
         self.bot_msg_seq += 1;
         let spec = TaskSpec {
             id: format!("{bot_id}-msg-{}", self.bot_msg_seq),
-            idempotency_key: format!("{bot_id}-msg-{}", self.bot_msg_seq),
+            // 幂等键 = request_id：重放同 id 返回既有任务（submit_inner 幂等）。
+            idempotency_key: format!("{bot_id}-req-{request_id}"),
             intent: input.to_string(),
             role: "bot-message".into(),
             host_fingerprint: "self".into(),
@@ -337,6 +342,56 @@ impl AgentDaemon {
         let child = self.submit_child(&bot.anchor_task_id, &spec, store::WaitPolicy::AllSettled, background)
             .map_err(|e| BotError::NotFound(format!("anchor 挂载失败：{e}")))?;
         Ok(child)
+    }
+
+    // ---------- M9-P2 协作制补全：abort 自底向上传播 ----------
+
+    /// 中止一个任务及其整棵子树（对齐 Pi Durable 的 abort 语义：
+    /// 「abort runs bottom-up，先中止子工作再撤自身效果」）。
+    ///
+    /// 返回按**自底向上**顺序（子先于父）被中止的任务 id 列表。
+    /// 每个节点迁移到其当前状态下可达的失败/拒绝终态：
+    /// - 未执行态（Queued/Planning/NeedsApproval/AwaitingHuman）→ Rejected；
+    /// - 执行态（Executing/Verifying）→ RollingBack → RolledBack；
+    /// - 已终态节点跳过。
+    pub fn abort_task(&mut self, task_id: &str) -> Result<Vec<String>, SubmitError> {
+        let mut aborted: Vec<String> = Vec::new();
+        // 先子后父（自底向上）。
+        let children = self.store.get_children(task_id);
+        for c in &children {
+            let mut sub = self.abort_task(&c.child_id)?;
+            aborted.append(&mut sub);
+        }
+        // 本节点。
+        if let Some(cur) = self.status(task_id) {
+            if !is_terminal(cur) {
+                // Queued 只能先到 Planning 再到 Rejected（状态机可达路径）。
+                if cur == TaskStatus::Queued {
+                    let _ = self.transition(task_id, TaskStatus::Planning);
+                }
+                let target = abort_target(self.status(task_id).unwrap_or(cur));
+                let _ = self.transition(task_id, target);
+                // Executing/Verifying → RollingBack 后补一步到 RolledBack（终态）。
+                if target == TaskStatus::RollingBack {
+                    let _ = self.transition(task_id, TaskStatus::RolledBack);
+                }
+            }
+        }
+        aborted.push(task_id.to_string());
+        Ok(aborted)
+    }
+}
+
+/// abort 的目标迁移：未执行态直接拒绝，执行态走回滚。
+fn abort_target(cur: TaskStatus) -> TaskStatus {
+    match cur {
+        TaskStatus::Queued
+        | TaskStatus::Planning
+        | TaskStatus::NeedsApproval
+        | TaskStatus::AwaitingHuman => TaskStatus::Rejected,
+        TaskStatus::Executing | TaskStatus::Verifying => TaskStatus::RollingBack,
+        TaskStatus::RollingBack => TaskStatus::RolledBack,
+        other => other,
     }
 }
 
@@ -539,7 +594,7 @@ mod tests {
     fn bot_message_creates_child_under_anchor() {
         let mut d = AgentDaemon::new();
         let id = d.create_bot(bot_spec("ops-bot")).unwrap();
-        let child = d.bot_message(&id, "清理 /var/log 老日志", Risk::L1).unwrap();
+        let child = d.bot_message(&id, "req-1", "清理 /var/log 老日志", Risk::L1).unwrap();
         // 子任务挂 anchor 下。
         let bot = d.get_bot(&id).unwrap();
         let children = d.store.get_children(&bot.anchor_task_id);
@@ -554,7 +609,7 @@ mod tests {
     fn bot_rejects_message_over_budget() {
         let mut d = AgentDaemon::new();
         let id = d.create_bot(bot_spec("ops-bot")).unwrap(); // budget L2
-        let err = d.bot_message(&id, "rm -rf /var/cache", Risk::L3).unwrap_err();
+        let err = d.bot_message(&id, "req-2", "rm -rf /var/cache", Risk::L3).unwrap_err();
         assert!(matches!(err, BotError::RiskOverBudget { .. }));
         // 未挂载任何子任务。
         let bot = d.get_bot(&id).unwrap();
@@ -566,13 +621,13 @@ mod tests {
         let mut d = AgentDaemon::new();
         let id = d.create_bot(bot_spec("ops-bot")).unwrap();
         d.stop_bot(&id).unwrap();
-        let err = d.bot_message(&id, "x", Risk::L1).unwrap_err();
+        let err = d.bot_message(&id, "req-3", "x", Risk::L1).unwrap_err();
         assert!(matches!(err, BotError::Stopped(_)));
         let err = d.spawn_subagent(&id, spec("s1", "k1"), Risk::L1, false).unwrap_err();
         assert!(matches!(err, BotError::Stopped(_)));
         // 重启后可操作。
         d.start_bot(&id).unwrap();
-        assert!(d.bot_message(&id, "x", Risk::L1).is_ok());
+        assert!(d.bot_message(&id, "req-4", "x", Risk::L1).is_ok());
     }
 
     #[test]
@@ -598,6 +653,74 @@ mod tests {
         let id = d.create_bot(bot_spec("ops-bot")).unwrap(); // budget L2
         let err = d.spawn_subagent(&id, spec("sub-l3", "k-l3"), Risk::L3, false).unwrap_err();
         assert!(matches!(err, BotError::RiskOverBudget { .. }));
+    }
+
+    // ---------- M9-P2 协作制补全 ----------
+
+    #[test]
+    fn abort_propagates_bottom_up() {
+        let mut d = AgentDaemon::new();
+        let parent = d.submit(&spec("p1", "kp"));
+        let c1 = d.submit_child(&parent, &spec("c1", "k1"), WaitPolicy::AllSettled, false).unwrap();
+        let c2 = d.submit_child(&parent, &spec("c2", "k2"), WaitPolicy::AllSettled, false).unwrap();
+        // c1 下还有孙任务。
+        let g1 = d.submit_child(&c1, &spec("g1", "k3"), WaitPolicy::Any, false).unwrap();
+
+        let aborted = d.abort_task(&parent).unwrap();
+        // 自底向上：孙 → 子 → 父。
+        let expected: Vec<&str> = vec![g1.as_str(), c1.as_str(), c2.as_str(), parent.as_str()];
+        assert_eq!(aborted.iter().map(|s| s.as_str()).collect::<Vec<_>>(), expected, "abort 顺序应为自底向上");
+
+        // 全部终态。
+        for id in [&g1, &c1, &c2, &parent] {
+            assert!(is_terminal(d.status(id).unwrap()), "{id} 应为终态");
+        }
+        // abort 后父不再阻塞（子任务已终态）。
+        let b = d.parent_blocked(&parent);
+        assert!(!b.blocked, "子树全部终态后父应解除阻塞");
+    }
+
+    #[test]
+    fn abort_executing_task_rolls_back() {
+        let mut d = AgentDaemon::new();
+        let t = d.submit(&spec("t1", "k1"));
+        // 推进到 Executing。
+        for to in [TaskStatus::Planning, TaskStatus::NeedsApproval, TaskStatus::Executing] {
+            let _ = d.transition(&t, to);
+        }
+        assert_eq!(d.status(&t), Some(TaskStatus::Executing));
+        let aborted = d.abort_task(&t).unwrap();
+        assert_eq!(aborted, vec!["t1".to_string()]);
+        assert_eq!(d.status(&t), Some(TaskStatus::RolledBack), "执行中 abort 应回滚到 RolledBack");
+    }
+
+    #[test]
+    fn abort_terminal_task_is_noop() {
+        let mut d = AgentDaemon::new();
+        let t = d.submit(&spec("t1", "k1"));
+        for to in [TaskStatus::Planning, TaskStatus::Rejected] {
+            let _ = d.transition(&t, to);
+        }
+        let aborted = d.abort_task(&t).unwrap();
+        assert_eq!(aborted, vec!["t1".to_string()]);
+        assert_eq!(d.status(&t), Some(TaskStatus::Rejected), "已终态不改变");
+    }
+
+    #[test]
+    fn bot_message_is_replay_safe_by_request_id() {
+        let mut d = AgentDaemon::new();
+        let id = d.create_bot(bot_spec("ops-bot")).unwrap();
+        let first = d.bot_message(&id, "req-42", "部署 nginx", Risk::L1).unwrap();
+        // 重放同 request_id → 同一子任务，不新建。
+        let second = d.bot_message(&id, "req-42", "部署 nginx", Risk::L1).unwrap();
+        assert_eq!(first, second, "同 request_id 重放应返回同一任务");
+        let bot = d.get_bot(&id).unwrap();
+        let children = d.store.get_children(&bot.anchor_task_id);
+        assert_eq!(children.len(), 1, "重放不新建子任务");
+        // 不同 request_id → 新任务。
+        let third = d.bot_message(&id, "req-43", "部署 nginx", Risk::L1).unwrap();
+        assert_ne!(first, third);
+        assert_eq!(d.store.get_children(&bot.anchor_task_id).len(), 2);
     }
 
     #[test]

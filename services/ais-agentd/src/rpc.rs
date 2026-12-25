@@ -161,14 +161,24 @@ fn dispatch(
                 code: "InvalidParams".into(),
                 message: "缺少 botId".into(),
             })?;
+            // requestId 为幂等键（replay-safe）；缺省时用输入哈希降级。
             let input = params.get("input").and_then(|v| v.as_str()).unwrap_or("");
+            let request_id = params.get("requestId").and_then(|v| v.as_str()).unwrap_or(input);
             let risk = match params.get("risk").and_then(|v| v.as_str()).unwrap_or("L1") {
                 "L0" => Risk::L0, "L1" => Risk::L1, "L2" => Risk::L2, "L3" => Risk::L3,
                 other => return Err(RpcError { code: "InvalidParams".into(), message: format!("未知风险：{other}") }),
             };
-            let task_id = d.bot_message(bot_id, input, risk)
+            let task_id = d.bot_message(bot_id, request_id, input, risk)
                 .map_err(|e| RpcError { code: "BotError".into(), message: e.to_string() })?;
             Ok(serde_json::json!({ "taskId": task_id }))
+        }
+        "abortTask" => {
+            let task_id = params.get("taskId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 taskId".into(),
+            })?;
+            let aborted = d.abort_task(task_id).map_err(|e| rpc_err(&e))?;
+            Ok(serde_json::json!({ "aborted": aborted }))
         }
         "spawnSubagent" => {
             let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
