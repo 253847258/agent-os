@@ -7,6 +7,7 @@
 pub mod bot;
 pub mod plan;
 pub mod rpc;
+pub mod skills;
 pub mod store;
 
 pub use ais_core::{
@@ -14,6 +15,7 @@ pub use ais_core::{
 };
 
 pub use bot::{Bot, BotError, BotRegistry, BotSpec, BotStatus};
+pub use skills::{parse_skill_md, Skill, SkillError, SkillRegistry};
 pub use store::{StatusUpdateOutcome, StoreError, TaskStore};
 
 /// 组装配置：默认内存，或指定 SQLite 路径启用持久化。
@@ -36,6 +38,8 @@ pub struct AgentDaemon {
     ttl_default_ms: u64,
     /// BOT 消息序号（幂等键生成）。
     bot_msg_seq: u64,
+    /// skills 注册表（M9-P3 复刻 Pi skills；内存缓存，源文件在文件系统）。
+    skills: SkillRegistry,
 }
 
 #[derive(Debug, PartialEq)]
@@ -85,7 +89,7 @@ impl AgentDaemon {
     }
 
     fn with_store(store: Box<dyn TaskStore>, ttl_default_ms: u64) -> Self {
-        AgentDaemon { store, ttl_default_ms, bot_msg_seq: 0 }
+        AgentDaemon { store, ttl_default_ms, bot_msg_seq: 0, skills: SkillRegistry::new() }
     }
 
     /// 提交任务：同一 idempotency_key 返回已有 task_id（幂等，不重复建任务）。
@@ -421,6 +425,38 @@ impl AgentDaemon {
             .collect();
         let take_n = terminal.len().saturating_sub(keep);
         Ok(terminal.into_iter().take(take_n).collect())
+    }
+
+    // ---------- M9-P3 skills 注册表（复刻 Pi skills + 信任审批） ----------
+
+    /// 注册技能（解析 SKILL.md）。默认未信任（Agent OS 审批语义）。
+    pub fn register_skill(&mut self, skill_md: &str) -> Result<Skill, SkillError> {
+        self.skills.register(skill_md)
+    }
+
+    /// 技能轻量列表（name + description，无正文）。
+    pub fn list_skills(&self) -> Vec<Skill> {
+        self.skills.list()
+    }
+
+    /// 可用技能（仅已信任）。
+    pub fn available_skills(&self) -> Vec<Skill> {
+        self.skills.available()
+    }
+
+    /// 懒加载全文（未信任拒绝）。
+    pub fn load_skill(&self, name: &str) -> Result<Skill, SkillError> {
+        self.skills.load(name)
+    }
+
+    /// 信任技能（本机管理员审批后启用）。
+    pub fn trust_skill(&mut self, name: &str) -> Result<(), SkillError> {
+        self.skills.trust(name)
+    }
+
+    /// 按任务文本匹配可用技能（懒加载的触发判定）。
+    pub fn match_skills(&self, task_text: &str) -> Vec<String> {
+        self.skills.match_task(task_text)
     }
 }
 

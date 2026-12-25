@@ -180,6 +180,46 @@ fn dispatch(
             let aborted = d.abort_task(task_id).map_err(|e| rpc_err(&e))?;
             Ok(serde_json::json!({ "aborted": aborted }))
         }
+        // M9-P3 skills 注册表（对齐 Agent Skills 规范 + 信任审批）。
+        "registerSkill" => {
+            let skill_md = params.get("skillMd").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 skillMd".into(),
+            })?;
+            let skill = d.register_skill(skill_md)
+                .map_err(|e| RpcError { code: "SkillError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "name": skill.name, "trusted": skill.trusted }))
+        }
+        "listSkills" => {
+            let skills = d.list_skills();
+            Ok(serde_json::json!({
+                "items": skills.iter().map(|s| serde_json::json!({
+                    "name": s.name, "description": s.description, "trusted": s.trusted,
+                })).collect::<Vec<_>>()
+            }))
+        }
+        "loadSkill" => {
+            let name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 name".into(),
+            })?;
+            let skill = d.load_skill(name)
+                .map_err(|e| RpcError { code: "SkillError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "name": skill.name, "body": skill.body }))
+        }
+        "trustSkill" => {
+            let name = params.get("name").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
+                code: "InvalidParams".into(),
+                message: "缺少 name".into(),
+            })?;
+            d.trust_skill(name)
+                .map_err(|e| RpcError { code: "SkillError".into(), message: e.to_string() })?;
+            Ok(serde_json::json!({ "ok": true }))
+        }
+        "matchSkills" => {
+            let text = params.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(serde_json::json!({ "matches": d.match_skills(text) }))
+        }
         "spawnSubagent" => {
             let bot_id = params.get("botId").and_then(|v| v.as_str()).ok_or_else(|| RpcError {
                 code: "InvalidParams".into(),
