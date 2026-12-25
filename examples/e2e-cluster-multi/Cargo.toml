@@ -1,0 +1,18 @@
+[package]
+name = "e2e-cluster-multi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "跨主机聚群演示：双主机 A2A 互派维护任务（验签 + 双层审批，全真实 socket）"
+
+[[bin]]
+name = "e2e-cluster-multi"
+path = "src/main.rs"
+
+[dependencies]
+ais-core = { path = "../../core" }
+ais-rpc = { path = "../../rpc" }
+ais-agentd = { path = "../../services/ais-agentd" }
+ais-a2ad = { path = "../../services/ais-a2ad" }
+ais-sshguard = { path = "../../services/ais-sshguard" }
+serde_json = "1"

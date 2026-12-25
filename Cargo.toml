@@ -1,3 +1,3 @@
 [workspace]
-members = ["core", "rpc", "services/*", "console", "examples/e2e-demo", "examples/e2e-cluster"]
+members = ["core", "rpc", "services/*", "console", "examples/e2e-demo", "examples/e2e-cluster", "examples/e2e-cluster-multi"]
 resolver = "2"
